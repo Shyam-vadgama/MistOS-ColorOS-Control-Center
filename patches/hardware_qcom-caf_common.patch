@@ -1,0 +1,26 @@
+diff --git a/qcom_boards.mk b/qcom_boards.mk
+index 9428096..ce9632f 100644
+--- a/qcom_boards.mk
++++ b/qcom_boards.mk
+@@ -40,7 +40,7 @@ QCOM_BOARD_PLATFORMS += crow
+ # UM 6.1
+ QCOM_BOARD_PLATFORMS += pineapple
+ QCOM_BOARD_PLATFORMS += volcano
+-
++QCOM_BOARD_PLATFORMS += pitti
+ # UM 6.6
+ QCOM_BOARD_PLATFORMS += sun
+ 
+diff --git a/qcom_defs.mk b/qcom_defs.mk
+index 66d7dbd..a2bd3f1 100644
+--- a/qcom_defs.mk
++++ b/qcom_defs.mk
+@@ -11,7 +11,7 @@ UM_4_19_FAMILY := kona lito bengal
+ UM_5_4_FAMILY := lahaina holi
+ UM_5_10_FAMILY := taro parrot
+ UM_5_15_FAMILY := kalama crow
+-UM_6_1_FAMILY := pineapple volcano
++UM_6_1_FAMILY := pineapple volcano pitti
+ UM_6_6_FAMILY := sun
+ 
+ ifeq ($(TARGET_KERNEL_VERSION),4.19)

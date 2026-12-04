@@ -1,0 +1,149 @@
+diff --git a/res/values/mist_arrays.xml b/res/values/mist_arrays.xml
+index 1838564..47577fd 100644
+--- a/res/values/mist_arrays.xml
++++ b/res/values/mist_arrays.xml
+@@ -1840,11 +1840,13 @@
+     <string-array name="ax_qs_style_entries">
+         <item>@string/ax_qs_style_stock</item>
+         <item>@string/ax_qs_style_custom</item>
++        <item>@string/ax_qs_style_coloros</item>
+     </string-array>
+ 
+     <string-array name="ax_qs_style_values" translatable="false">
+         <item>0</item>
+         <item>1</item>
++        <item>2</item>
+     </string-array>
+ 
+     <!-- Axion QS Slider Styles -->
+diff --git a/res/values/mist_strings.xml b/res/values/mist_strings.xml
+index 70b5f30..a48de90 100644
+--- a/res/values/mist_strings.xml
++++ b/res/values/mist_strings.xml
+@@ -1917,6 +1917,12 @@
+     <string name="ax_qs_style_title">Quick Settings style</string>
+     <string name="ax_qs_style_stock">Android 17 (default)</string>
+     <string name="ax_qs_style_custom">Mistify custom</string>
++    <string name="ax_qs_style_coloros">ColorOS (blurred glass)</string>
++    <string name="qs_coloros_category">ColorOS QS</string>
++    <string name="qs_coloros_media_art_fill_title">Fill media card with album art</string>
++    <string name="qs_coloros_media_art_fill_summary">Stretch album art across the ColorOS media player instead of the thumbnail</string>
++    <string name="qs_tile_label_hide_title">Hide label</string>
++    <string name="qs_tile_label_hide_summary">Only show icon in tile</string>
+     <string name="ax_qs_panel_customisations_category">QS Panel Customisations</string>
+     <string name="ax_qs_panel_customisations_title">Panel Customisations</string>
+     <string name="ax_qs_panel_customisations_summary">Customize the Quick Settings panel</string>
+diff --git a/res/xml/mist_settings_quick_settings.xml b/res/xml/mist_settings_quick_settings.xml
+index 1a3c457..2b08bdb 100644
+--- a/res/xml/mist_settings_quick_settings.xml
++++ b/res/xml/mist_settings_quick_settings.xml
+@@ -34,6 +34,24 @@
+             android:fragment="org.mist.settings.fragments.quicksettings.PanelCustomisations" />
+     </PreferenceCategory>
+ 
++    <!-- ColorOS QS Options -->
++    <PreferenceCategory
++        android:key="qs_coloros_category"
++        android:title="@string/qs_coloros_category">
++
++        <org.mist.settings.preferences.SecureSettingSwitchPreference
++            android:key="qs_coloros_media_art_fill"
++            android:title="@string/qs_coloros_media_art_fill_title"
++            android:summary="@string/qs_coloros_media_art_fill_summary"
++            android:defaultValue="false" />
++
++        <org.mist.settings.preferences.SystemSettingSwitchPreference
++            android:key="qs_tile_label_hide"
++            android:title="@string/qs_tile_label_hide_title"
++            android:summary="@string/qs_tile_label_hide_summary"
++            android:defaultValue="false" />
++    </PreferenceCategory>
++
+     <PreferenceCategory
+         android:key="quick_settings_interface_category"
+         android:title="@string/quick_settings_interface_category">
+diff --git a/src/org/mist/settings/fragments/quicksettings/QuickSettings.java b/src/org/mist/settings/fragments/quicksettings/QuickSettings.java
+index f689ab6..b783949 100644
+--- a/src/org/mist/settings/fragments/quicksettings/QuickSettings.java
++++ b/src/org/mist/settings/fragments/quicksettings/QuickSettings.java
+@@ -47,7 +47,11 @@ public class QuickSettings extends SettingsPreferenceFragment implements
+     private static final String KEY_AX_QS_PANEL_CUSTOMISATIONS_CATEGORY =
+             "ax_qs_panel_customisations_category";
+     private static final String KEY_AX_QS_PANEL_CUSTOMISATIONS = "ax_qs_panel_customisations";
++    private static final String KEY_QS_COLOROS_CATEGORY = "qs_coloros_category";
++    private static final String KEY_QS_COLOROS_MEDIA_ART_FILL = "qs_coloros_media_art_fill";
++    private static final String KEY_QS_TILE_LABEL_HIDE = "qs_tile_label_hide";
+     private static final int QS_STYLE_CUSTOM = 1;
++    private static final int QS_STYLE_COLOROS = 2;
+ 
+     private static final String KEY_AX_QS_PANEL_MODE = "ax_qs_panel_mode";
+     private static final String KEY_AX_QS_QUICK_PANEL_ON_LEFT = "ax_qs_quick_panel_on_left";
+@@ -64,6 +68,7 @@ public class QuickSettings extends SettingsPreferenceFragment implements
+ 
+     private SecureSettingListPreference mQsStyle;
+     private PreferenceCategory mQsPanelCustomisationsCategory;
++    private PreferenceCategory mColorOSCategory;
+     private SecureSettingListPreference mQsPanelMode;
+     private SecureSettingListPreference mQsQuickPanelOnLeft;
+     private SecureSettingListPreference mQsBrightnessSliderStyle;
+@@ -90,11 +95,12 @@ public class QuickSettings extends SettingsPreferenceFragment implements
+         // Mistify custom QS settings are only shown when that style is selected; otherwise the
+         // device runs the stock Android QS.
+         mQsPanelCustomisationsCategory = findPreference(KEY_AX_QS_PANEL_CUSTOMISATIONS_CATEGORY);
++        mColorOSCategory = findPreference(KEY_QS_COLOROS_CATEGORY);
+         mQsStyle = findPreference(KEY_AX_QS_STYLE);
+         if (mQsStyle != null) {
+             mQsStyle.setOnPreferenceChangeListener(this);
+         }
+-        updateCustomStyleVisibility(isCustomStyleSelected(context));
++        updateStyleVisibility(getQsStyle(context));
+ 
+         mQsPanelMode = findPreference(KEY_AX_QS_PANEL_MODE);
+         if (mQsPanelMode != null) {
+@@ -160,14 +166,21 @@ public class QuickSettings extends SettingsPreferenceFragment implements
+         }
+     }
+ 
+-    private static boolean isCustomStyleSelected(Context context) {
++    private static int getQsStyle(Context context) {
+         return Settings.Secure.getIntForUser(context.getContentResolver(),
+-                KEY_AX_QS_STYLE, 0, UserHandle.USER_CURRENT) == QS_STYLE_CUSTOM;
++                KEY_AX_QS_STYLE, 0, UserHandle.USER_CURRENT);
++    }
++
++    private static boolean isCustomStyleSelected(Context context) {
++        return getQsStyle(context) == QS_STYLE_CUSTOM;
+     }
+ 
+-    private void updateCustomStyleVisibility(boolean customStyle) {
++    private void updateStyleVisibility(int style) {
+         if (mQsPanelCustomisationsCategory != null) {
+-            mQsPanelCustomisationsCategory.setVisible(customStyle);
++            mQsPanelCustomisationsCategory.setVisible(style == QS_STYLE_CUSTOM);
++        }
++        if (mColorOSCategory != null) {
++            mColorOSCategory.setVisible(style == QS_STYLE_COLOROS);
+         }
+     }
+ 
+@@ -183,7 +196,7 @@ public class QuickSettings extends SettingsPreferenceFragment implements
+     @Override
+     public boolean onPreferenceChange(Preference preference, Object newValue) {
+         if (preference == mQsStyle) {
+-            updateCustomStyleVisibility(Integer.parseInt((String) newValue) == QS_STYLE_CUSTOM);
++            updateStyleVisibility(Integer.parseInt((String) newValue));
+             return true;
+         } else if (preference == mShowBrightnessSlider) {
+             int value = Integer.parseInt((String) newValue);
+@@ -268,6 +281,11 @@ public class QuickSettings extends SettingsPreferenceFragment implements
+                 keys.add(KEY_AX_QS_PANEL_CUSTOMISATIONS);
+             }
+ 
++            if (getQsStyle(context) != QS_STYLE_COLOROS) {
++                keys.add(KEY_QS_COLOROS_MEDIA_ART_FILL);
++                keys.add(KEY_QS_TILE_LABEL_HIDE);
++            }
++
+             return keys;
+         }
+     };

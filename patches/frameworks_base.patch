@@ -1,0 +1,3619 @@
+diff --git a/core/java/android/view/ThreadedRenderer.java b/core/java/android/view/ThreadedRenderer.java
+index fcbb77228..21f3c9fea 100644
+--- a/core/java/android/view/ThreadedRenderer.java
++++ b/core/java/android/view/ThreadedRenderer.java
+@@ -742,6 +742,7 @@ public final class ThreadedRenderer extends HardwareRenderer {
+     private void updateRootDisplayList(View view, DrawCallbacks callbacks) {
+         Trace.traceBegin(Trace.TRACE_TAG_VIEW, "Record View#draw()");
+         updateViewTreeDisplayList(view);
++        callbacks.onContentDrawn();
+ 
+         // Consume and set the frame callback after we dispatch draw to the view above, but before
+         // onPostDraw below which may reset the callback for the next frame.  This ensures that
+@@ -804,6 +805,8 @@ public final class ThreadedRenderer extends HardwareRenderer {
+      * a threaded renderer instance.
+      */
+     interface DrawCallbacks {
++        void onContentDrawn();
++
+         /**
+          * Invoked before a view is drawn by a threaded renderer.
+          * This method can be used to apply transformations to the
+diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
+index c4d97caf7..55487ed82 100644
+--- a/core/java/android/view/ViewRootImpl.java
++++ b/core/java/android/view/ViewRootImpl.java
+@@ -13703,6 +13703,11 @@ public final class ViewRootImpl implements ViewParent,
+         return mBlurRegionAggregator.createBackgroundBlurDrawable(mContext);
+     }
+ 
++    @Override
++    public void onContentDrawn() {
++        mBlurRegionAggregator.onFrameDraw();
++    }
++
+     @Override
+     public void onDescendantUnbufferedRequested() {
+         mUnbufferedInputSource = mView.mUnbufferedInputSource;
+diff --git a/core/java/com/android/internal/graphics/drawable/BackgroundBlurDrawable.java b/core/java/com/android/internal/graphics/drawable/BackgroundBlurDrawable.java
+index dd1797156..9cd259e32 100644
+--- a/core/java/com/android/internal/graphics/drawable/BackgroundBlurDrawable.java
++++ b/core/java/com/android/internal/graphics/drawable/BackgroundBlurDrawable.java
+@@ -37,7 +37,6 @@ import android.util.ArraySet;
+ import android.util.Log;
+ import android.util.LongSparseArray;
+ import android.view.ViewRootImpl;
+-import android.view.ViewTreeObserver;
+ 
+ import java.util.ArrayList;
+ 
+@@ -54,6 +53,31 @@ public final class BackgroundBlurDrawable extends Drawable {
+     private static final String TAG = BackgroundBlurDrawable.class.getSimpleName();
+     private static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
+ 
++    /** The region is blurred and nothing else. */
++    public static final int MATERIAL_NONE = 0;
++    /** ColorOS glass of a tile that is off, in the dark theme. */
++    public static final int MATERIAL_TILE_DARK = 1;
++    /** ColorOS glass of a tile that is on, in the dark theme. */
++    public static final int MATERIAL_TILE_ACTIVE_DARK = 2;
++    /** ColorOS glass of a tile that is off, in the light theme. */
++    public static final int MATERIAL_TILE_LIGHT = 3;
++    /** ColorOS glass of a tile that is on, in the light theme. */
++    public static final int MATERIAL_TILE_ACTIVE_LIGHT = 4;
++    /** ColorOS glass of a panel, in the dark theme. Drawn before the other materials. */
++    public static final int MATERIAL_PANEL_DARK = 5;
++    /** ColorOS glass of a panel, in the light theme. Drawn before the other materials. */
++    public static final int MATERIAL_PANEL_LIGHT = 6;
++    /** ColorOS glass of a card, in the dark theme. */
++    public static final int MATERIAL_CARD_DARK = 7;
++    /** ColorOS glass of a card, in the light theme. */
++    public static final int MATERIAL_CARD_LIGHT = 8;
++    /** ColorOS glass of a heads up, in the dark theme. */
++    public static final int MATERIAL_HEADS_UP_DARK = 9;
++    /** ColorOS glass of a heads up, in the light theme. */
++    public static final int MATERIAL_HEADS_UP_LIGHT = 10;
++    /** Neutral glass of a dock. */
++    public static final int MATERIAL_DOCK = 11;
++
+     private final Aggregator mAggregator;
+     private final RenderNode mRenderNode;
+     private final Paint mPaint = new Paint();
+@@ -65,6 +89,7 @@ public final class BackgroundBlurDrawable extends Drawable {
+     // Confined to UiThread. The values are copied into a BlurRegion, which lives on
+     // RenderThread to avoid interference with UiThread updates.
+     private int mBlurRadius;
++    private int mMaterial = MATERIAL_NONE;
+     private float mCornerRadiusTLX;
+ 
+     private float mCornerRadiusTLY;
+@@ -169,6 +194,25 @@ public final class BackgroundBlurDrawable extends Drawable {
+         }
+     }
+ 
++    /**
++     * Sets the glass the region is drawn with by SurfaceFlinger, one of the {@code MATERIAL_*}
++     * values. {@link #MATERIAL_NONE} is the plain blur, which is what a region has by default.
++     */
++    public void setMaterial(int material) {
++        if (mMaterial != material) {
++            mMaterial = material;
++            invalidateSelf();
++            mAggregator.onBlurDrawableUpdated(this);
++        }
++    }
++
++    /**
++     * Returns the glass the region is drawn with.
++     */
++    public int getMaterial() {
++        return mMaterial;
++    }
++
+     /**
+      * Sets the corner radius, in degrees.
+      */
+@@ -227,6 +271,13 @@ public final class BackgroundBlurDrawable extends Drawable {
+ 
+     @Override
+     public void setBounds(int left, int top, int right, int bottom) {
++        final Rect bounds = getBounds();
++        // Callers also set bounds while drawing. Keep the existing path generation when its
++        // geometry is unchanged, but rebuild an empty path after becoming visible again.
++        if (bounds.left == left && bounds.top == top && bounds.right == right
++                && bounds.bottom == bottom && !mRectPath.isEmpty()) {
++            return;
++        }
+         super.setBounds(left, top, right, bottom);
+         mRenderNode.setPosition(left, top, right, bottom);
+         updatePath();
+@@ -237,10 +288,10 @@ public final class BackgroundBlurDrawable extends Drawable {
+         mTmpRadii[1] = mCornerRadiusTLY;
+         mTmpRadii[2] = mCornerRadiusTRX;
+         mTmpRadii[3] = mCornerRadiusTRY;
+-        mTmpRadii[4] = mCornerRadiusBLX;
+-        mTmpRadii[5] = mCornerRadiusBLY;
+-        mTmpRadii[6] = mCornerRadiusBRX;
+-        mTmpRadii[7] = mCornerRadiusBRY;
++        mTmpRadii[4] = mCornerRadiusBRX;
++        mTmpRadii[5] = mCornerRadiusBRY;
++        mTmpRadii[6] = mCornerRadiusBLX;
++        mTmpRadii[7] = mCornerRadiusBLY;
+         mRectPath.reset();
+         if (getAlpha() == 0 || !isVisible()) {
+             return;
+@@ -264,6 +315,7 @@ public final class BackgroundBlurDrawable extends Drawable {
+     public String toString() {
+         return "BackgroundBlurDrawable{"
+             + "blurRadius=" + mBlurRadius
++            + ", material=" + mMaterial
+             + ", corners={" + mCornerRadiusTLX
+             + "," + mCornerRadiusTLY
+             + "," + mCornerRadiusTRX
+@@ -292,7 +344,6 @@ public final class BackgroundBlurDrawable extends Drawable {
+         private final ViewRootImpl mViewRoot;
+         private BlurRegion[] mTmpBlurRegionsForFrame = new BlurRegion[0];
+         private boolean mHasUiUpdates;
+-        private ViewTreeObserver.OnPreDrawListener mOnPreDrawListener;
+ 
+         public Aggregator(ViewRootImpl viewRoot) {
+             mViewRoot = viewRoot;
+@@ -336,41 +387,28 @@ public final class BackgroundBlurDrawable extends Drawable {
+                 }
+             }
+ 
+-            if (mOnPreDrawListener == null && mViewRoot.getView() != null
+-                    && hasRegions()) {
+-                registerPreDrawListener();
+-
+-                if (mHasUiUpdates) {
+-                    mViewRoot.getView().invalidate();
+-                }
++            if (mHasUiUpdates && mViewRoot.getView() != null) {
++                mViewRoot.getView().invalidate();
+             }
+         }
+ 
+-        private void registerPreDrawListener() {
+-            mOnPreDrawListener = () -> {
+-                final boolean hasUiUpdates = hasUpdates();
+-
+-                if (hasUiUpdates || hasRegions()) {
+-                    final BlurRegion[] blurRegionsForNextFrame = getBlurRegionsCopyForRT();
+-
+-                    mViewRoot.registerRtFrameCallback(frame -> {
+-                        synchronized (mRtLock) {
+-                            mLastFrameNumber = frame;
+-                            mLastFrameBlurRegions = blurRegionsForNextFrame;
+-                            handleDispatchBlurTransactionLocked(
+-                                    frame, blurRegionsForNextFrame, hasUiUpdates);
+-                        }
+-                    });
+-                }
+-                if (!hasRegions() && mViewRoot.getView() != null) {
+-                    mViewRoot.getView().getViewTreeObserver()
+-                            .removeOnPreDrawListener(mOnPreDrawListener);
+-                    mOnPreDrawListener = null;
+-                }
+-                return true;
+-            };
+-
+-            mViewRoot.getView().getViewTreeObserver().addOnPreDrawListener(mOnPreDrawListener);
++        /** Called for each rendered content frame. */
++        @UiThread
++        public void onFrameDraw() {
++            final boolean hasUiUpdates = hasUpdates();
++
++            if (hasUiUpdates || hasRegions()) {
++                final BlurRegion[] blurRegionsForNextFrame = getBlurRegionsCopyForRT();
++
++                mViewRoot.registerRtFrameCallback(frame -> {
++                    synchronized (mRtLock) {
++                        mLastFrameNumber = frame;
++                        mLastFrameBlurRegions = blurRegionsForNextFrame;
++                        handleDispatchBlurTransactionLocked(
++                                frame, blurRegionsForNextFrame, hasUiUpdates);
++                    }
++                });
++            }
+         }
+ 
+         // Called from a thread pool
+@@ -385,7 +423,9 @@ public final class BackgroundBlurDrawable extends Drawable {
+                 }
+                 frameRtUpdates.add(update);
+ 
+-                if (mLastFrameNumber == frameNumber) {
++                // No regions were sent yet when the frame callback has not run; the update then
++                // stays queued for the next frame.
++                if (mLastFrameNumber == frameNumber && mLastFrameBlurRegions != null) {
+                     // The transaction for this frame has already been sent, so we have to manually
+                     // trigger sending a transaction here in order to apply this position update
+                     handleDispatchBlurTransactionLocked(frameNumber, mLastFrameBlurRegions, true);
+@@ -497,6 +537,7 @@ public final class BackgroundBlurDrawable extends Drawable {
+      */
+     public static final class BlurRegion {
+         public final int blurRadius;
++        public final int material;
+         public final float cornerRadiusTLX;
+         public final float cornerRadiusTRX;
+         public final float cornerRadiusTRY;
+@@ -511,6 +552,7 @@ public final class BackgroundBlurDrawable extends Drawable {
+         BlurRegion(BackgroundBlurDrawable drawable) {
+             alpha = drawable.mAlpha / 255f;
+             blurRadius = drawable.mBlurRadius;
++            material = drawable.mMaterial;
+             cornerRadiusTLX = drawable.mCornerRadiusTLX;
+             cornerRadiusTLY = drawable.mCornerRadiusTLY;
+             cornerRadiusTRX = drawable.mCornerRadiusTRX;
+@@ -526,7 +568,7 @@ public final class BackgroundBlurDrawable extends Drawable {
+          * Serializes this class into a float array that's more JNI friendly.
+          */
+         float[] toFloatArray() {
+-            final float[] floatArray = new float[14];
++            final float[] floatArray = new float[15];
+             floatArray[0] = blurRadius;
+             floatArray[1] = alpha;
+             floatArray[2] = rect.left;
+@@ -541,6 +583,7 @@ public final class BackgroundBlurDrawable extends Drawable {
+             floatArray[11] = cornerRadiusBLY;
+             floatArray[12] = cornerRadiusBRX;
+             floatArray[13] = cornerRadiusBRY;
++            floatArray[14] = material;
+             return floatArray;
+         }
+ 
+@@ -548,6 +591,7 @@ public final class BackgroundBlurDrawable extends Drawable {
+         public String toString() {
+             return "BlurRegion{"
+                     + "blurRadius=" + blurRadius
++                    + ", material=" + material
+                     + ", corners={" + cornerRadiusTLX
+                     + "," + cornerRadiusTLY
+                     + "," + cornerRadiusTRX
+diff --git a/core/jni/android_view_SurfaceControl.cpp b/core/jni/android_view_SurfaceControl.cpp
+index cf3c012bb..d5a1b9c6a 100644
+--- a/core/jni/android_view_SurfaceControl.cpp
++++ b/core/jni/android_view_SurfaceControl.cpp
+@@ -922,10 +922,13 @@ static void nativeSetBlurRegions(JNIEnv* env, jclass clazz, jlong transactionObj
+ 
+     std::vector<BlurRegion> blurRegionVector;
+     const int size = regionsLength;
+-    float region[14];
++    float region[15];
+     for (int i = 0; i < size; i++) {
+         jfloatArray regionArray = (jfloatArray)env->GetObjectArrayElement(regions, i);
+-        env->GetFloatArrayRegion(regionArray, 0, 14, region);
++        jsize length = env->GetArrayLength(regionArray);
++        if (length > 15) length = 15;
++        region[14] = 0;
++        env->GetFloatArrayRegion(regionArray, 0, length, region);
+         float blurRadius = region[0];
+         float alpha = region[1];
+         float left = region[2];
+@@ -954,7 +957,8 @@ static void nativeSetBlurRegions(JNIEnv* env, jclass clazz, jlong transactionObj
+                                               .left = static_cast<int>(left),
+                                               .top = static_cast<int>(top),
+                                               .right = static_cast<int>(right),
+-                                              .bottom = static_cast<int>(bottom)});
++                                              .bottom = static_cast<int>(bottom),
++                                              .material = static_cast<int32_t>(region[14])});
+     }
+ 
+     transaction->setBlurRegions(ctrl, blurRegionVector);
+diff --git a/packages/SystemUI/compose/features/src/com/android/systemui/common/ui/compose/PagerDots.kt b/packages/SystemUI/compose/features/src/com/android/systemui/common/ui/compose/PagerDots.kt
+index 680749f84..4cdda403a 100644
+--- a/packages/SystemUI/compose/features/src/com/android/systemui/common/ui/compose/PagerDots.kt
++++ b/packages/SystemUI/compose/features/src/com/android/systemui/common/ui/compose/PagerDots.kt
+@@ -75,10 +75,12 @@ fun PagerDots(
+     showArrows: Boolean = false,
+     /** Whether to cycle through pages on click on the pager dots */
+     clickToCyclePages: Boolean = false,
++    /** Keep the active dot circular instead of widening it into a pill. */
++    roundDots: Boolean = false,
+ ) {
+     if (pagerState.pageCount < 2) return
+ 
+-    val activeDotWidth = dotSize * 2
++    val activeDotWidth = if (roundDots) dotSize else dotSize * 2
+     // Active dot + inactive dots + spacing
+     val totalWidth =
+         activeDotWidth +
+@@ -166,9 +168,11 @@ fun PagerDots(
+                 var x = 0f
+                 repeat(pagerState.pageCount) { page ->
+                     val width =
+-                        when (page) {
+-                            impactedIndex -> dotSizePx + dotSizePx * offsetFraction
+-                            pagerState.currentPage -> activeDotWidthPx - dotSizePx * offsetFraction
++                        when {
++                            roundDots -> dotSizePx
++                            page == impactedIndex -> dotSizePx + dotSizePx * offsetFraction
++                            page == pagerState.currentPage ->
++                                activeDotWidthPx - dotSizePx * offsetFraction
+                             else -> dotSizePx
+                         }
+ 
+diff --git a/packages/SystemUI/res/layout/combined_qs_header.xml b/packages/SystemUI/res/layout/combined_qs_header.xml
+index 2c40e0422..ea2ba3d28 100644
+--- a/packages/SystemUI/res/layout/combined_qs_header.xml
++++ b/packages/SystemUI/res/layout/combined_qs_header.xml
+@@ -170,4 +170,20 @@ frame when animating QS <-> QQS transition
+ 
+     </FrameLayout>
+ 
++    <!-- The notification settings button of the ColorOS collapsed header, see
++         qqs_header_coloros. Every other header keeps it gone. -->
++    <ImageView
++        android:id="@+id/coloros_notification_settings"
++        android:layout_width="@dimen/qqs_coloros_settings_size"
++        android:layout_height="@dimen/qqs_coloros_settings_size"
++        android:padding="10dp"
++        android:background="@drawable/coloros_shade_header_button"
++        android:src="@drawable/ic_settings"
++        android:tint="@color/shade_header_text_color"
++        android:scaleType="fitCenter"
++        android:contentDescription="@string/notification_settings_button_description"
++        android:visibility="gone"
++        app:layout_constraintEnd_toEndOf="@id/end_guide"
++        app:layout_constraintTop_toTopOf="parent" />
++
+ </com.android.systemui.util.NoRemeasureMotionLayout>
+diff --git a/packages/SystemUI/res/values-night/mist_colors.xml b/packages/SystemUI/res/values-night/mist_colors.xml
+index 26800cea2..914d7ef19 100644
+--- a/packages/SystemUI/res/values-night/mist_colors.xml
++++ b/packages/SystemUI/res/values-night/mist_colors.xml
+@@ -4,5 +4,6 @@
+      SPDX-License-Identifier: Apache-2.0
+ -->
+ <resources>
+-
++    <!-- ColorOS shade header button background -->
++    <color name="coloros_shade_header_button_bg">#24FFFFFF</color>
+ </resources>
+diff --git a/packages/SystemUI/res/values/mist_colors.xml b/packages/SystemUI/res/values/mist_colors.xml
+index 1d2ff4d8d..d7dc39f6d 100644
+--- a/packages/SystemUI/res/values/mist_colors.xml
++++ b/packages/SystemUI/res/values/mist_colors.xml
+@@ -11,4 +11,7 @@
+     <declare-styleable name="ProgressImageView">
+         <attr name="typeface" format="string" />
+     </declare-styleable>
++
++    <!-- ColorOS shade header button background -->
++    <color name="coloros_shade_header_button_bg">#1A000000</color>
+ </resources>
+diff --git a/packages/SystemUI/res/values/mist_dimens.xml b/packages/SystemUI/res/values/mist_dimens.xml
+index c8125c777..b69a9d39e 100644
+--- a/packages/SystemUI/res/values/mist_dimens.xml
++++ b/packages/SystemUI/res/values/mist_dimens.xml
+@@ -51,4 +51,22 @@
+ 
+     <!-- Biometric view -->
+     <dimen name="biometric_indicator_above_margin_bottom">8dp</dimen>
++
++    <!-- ColorOS QS header: distance from the top of the header to the status row, which sits
++         below the 44dp panel buttons -->
++    <dimen name="qs_coloros_header_status_top">106dp</dimen>
++    <dimen name="qs_coloros_header_height">104dp</dimen>
++
++    <!-- ColorOS collapsed header -->
++    <dimen name="qqs_coloros_clock_top">16dp</dimen>
++    <item name="qqs_coloros_clock_scale" format="float" type="dimen">3.6</item>
++    <dimen name="qqs_coloros_carrier_top">56dp</dimen>
++    <dimen name="qqs_coloros_settings_size">40dp</dimen>
++    <dimen name="qqs_coloros_settings_top">8dp</dimen>
++    <dimen name="qqs_coloros_header_extra">96dp</dimen>
++
++    <!-- The X pill under the notifications of the ColorOS shade that clears them -->
++    <dimen name="coloros_footer_clear_all_width">104dp</dimen>
++    <dimen name="coloros_footer_clear_all_height">48dp</dimen>
++    <dimen name="coloros_footer_clear_all_icon">24dp</dimen>
+ </resources>
+diff --git a/packages/SystemUI/res/values/mist_strings.xml b/packages/SystemUI/res/values/mist_strings.xml
+index 29f95fa0a..f0406150f 100644
+--- a/packages/SystemUI/res/values/mist_strings.xml
++++ b/packages/SystemUI/res/values/mist_strings.xml
+@@ -326,4 +326,31 @@
+ 
+     <!-- Label for UI element which writes a clipboard-only screenshot to storage [CHAR LIMIT=30] -->
+     <string name="screenshot_save_to_storage_label">Save to storage</string>
++
++    <!-- ColorOS style QS: shown in the media slot when nothing is playing -->
++    <string name="qs_coloros_no_media">Not playing</string>
++    <!-- ColorOS style QS: title of the tile editor [CHAR LIMIT=20] -->
++    <string name="qs_coloros_edit_title">Edit</string>
++    <!-- ColorOS style QS: hint under the title of the tile editor [CHAR LIMIT=40] -->
++    <string name="qs_coloros_edit_hint">Hold and drag to rearrange</string>
++    <!-- ColorOS style QS: heading of the pinned slots in the editor [CHAR LIMIT=30] -->
++    <string name="qs_coloros_edit_pinned">Pinned</string>
++    <!-- ColorOS style QS: hint while a pinned slot is picked in the editor [CHAR LIMIT=40] -->
++    <string name="qs_coloros_edit_pinned_pick">Tap a tile to pin it here</string>
++    <!-- ColorOS style QS: button that gives a pinned slot its default back [CHAR LIMIT=20] -->
++    <string name="qs_coloros_edit_pinned_default">Default</string>
++    <!-- ColorOS style QS: heading of current active tiles in the editor [CHAR LIMIT=30] -->
++    <string name="qs_coloros_edit_added">Added tiles</string>
++    <!-- ColorOS style QS: heading of the tiles that can be added in the editor [CHAR LIMIT=30] -->
++    <string name="qs_coloros_edit_more">More tiles</string>
++    <!-- ColorOS style QS: hint for removing a tile via drag [CHAR LIMIT=40] -->
++    <string name="qs_coloros_edit_remove_hint">Drag here to remove</string>
++    <!-- ColorOS style QS: empty state for added tiles [CHAR LIMIT=50] -->
++    <string name="qs_coloros_edit_empty_added">No active tiles. Tap or drag tiles from below to add.</string>
++    <!-- ColorOS style QS: empty state for available tiles [CHAR LIMIT=50] -->
++    <string name="qs_coloros_edit_empty_more">All tiles added</string>
++    <!-- ColorOS style QS: title of the pill that opens the Bluetooth devices [CHAR LIMIT=20] -->
++    <string name="qs_coloros_my_devices">My Devices</string>
++    <!-- ColorOS style QS: hint under the title of the My Devices pill [CHAR LIMIT=20] -->
++    <string name="qs_coloros_my_devices_hint">Tap to add</string>
+ </resources>
+diff --git a/packages/SystemUI/res/xml/combined_qs_header_scene.xml b/packages/SystemUI/res/xml/combined_qs_header_scene.xml
+index c16725682..d46fffeb6 100644
+--- a/packages/SystemUI/res/xml/combined_qs_header_scene.xml
++++ b/packages/SystemUI/res/xml/combined_qs_header_scene.xml
+@@ -98,6 +98,83 @@
+         </KeyFrameSet>
+     </Transition>
+ 
++    <!-- The same transition for the ColorOS header, whose collapsed state shows the carrier row
++         under the large clock, so the carrier group is not faded out at its start. -->
++    <Transition
++        android:id="@+id/coloros_header_transition"
++        app:constraintSetEnd="@id/qs_header_constraint"
++        app:constraintSetStart="@id/qqs_header_constraint"
++        motion:layoutDuringTransition="honorRequest">
++        <KeyFrameSet>
++            <!-- These positions are to prevent visual movement of @id/date -->
++            <KeyPosition
++                app:keyPositionType="deltaRelative"
++                app:percentX="0"
++                app:percentY="@dimen/percent_displacement_at_fade_out"
++                app:framePosition="@integer/fade_out_complete_frame"
++                app:sizePercent="0"
++                app:curveFit="linear"
++                app:motionTarget="@id/date" />
++            <KeyPosition
++                app:keyPositionType="deltaRelative"
++                app:percentX="1"
++                app:percentY="0.5"
++                app:sizePercent="1"
++                app:framePosition="50"
++                app:curveFit="linear"
++                app:motionTarget="@id/date" />
++            <KeyAttribute
++                app:motionTarget="@id/date"
++                app:framePosition="14"
++                android:alpha="0"
++                />
++            <KeyAttribute
++                app:motionTarget="@id/date"
++                app:framePosition="@integer/fade_in_start_frame"
++                android:alpha="0"
++                />
++            <KeyPosition
++                app:motionTarget="@id/shade_header_system_icons"
++                app:keyPositionType="deltaRelative"
++                app:percentX="0"
++                app:percentY="@dimen/percent_displacement_at_fade_out"
++                app:framePosition="@integer/fade_out_complete_frame"
++                app:sizePercent="0"
++                app:curveFit="linear" />
++            <KeyPosition
++                app:motionTarget="@id/shade_header_system_icons"
++                app:keyPositionType="deltaRelative"
++                app:percentX="1"
++                app:percentY="0.5"
++                app:framePosition="50"
++                app:sizePercent="1"
++                app:curveFit="linear" />
++            <KeyAttribute
++                app:motionTarget="@id/shade_header_system_icons"
++                app:framePosition="@integer/fade_out_complete_frame"
++                android:alpha="0"
++                />
++            <KeyAttribute
++                app:motionTarget="@id/shade_header_system_icons"
++                app:framePosition="@integer/fade_in_start_frame"
++                android:alpha="0"
++                />
++            <KeyPosition
++                app:motionTarget="@id/carrier_group"
++                app:percentX="1"
++                app:percentY="0.5"
++                app:framePosition="50"
++                app:percentWidth="1"
++                app:percentHeight="1"
++                app:curveFit="linear"
++                app:keyPositionType="deltaRelative" />
++            <KeyAttribute
++                app:motionTarget="@id/carrier_group"
++                app:framePosition="@integer/fade_in_start_frame"
++                android:alpha="0" />
++        </KeyFrameSet>
++    </Transition>
++
+     <Transition
+         android:id="@+id/large_screen_header_transition"
+         app:constraintSetStart="@id/large_screen_header_constraint"
+diff --git a/packages/SystemUI/res/xml/large_screen_shade_header.xml b/packages/SystemUI/res/xml/large_screen_shade_header.xml
+index eb0aae9eb..e252e63f9 100644
+--- a/packages/SystemUI/res/xml/large_screen_shade_header.xml
++++ b/packages/SystemUI/res/xml/large_screen_shade_header.xml
+@@ -73,4 +73,14 @@
+             app:layout_constraintEnd_toStartOf="@id/end_guide"
+             app:layout_constraintTop_toTopOf="parent" />
+     </Constraint>
++
++    <Constraint
++        android:id="@+id/coloros_notification_settings">
++        <Layout
++            android:layout_width="@dimen/qqs_coloros_settings_size"
++            android:layout_height="@dimen/qqs_coloros_settings_size"
++            app:layout_constraintEnd_toEndOf="@id/end_guide"
++            app:layout_constraintTop_toTopOf="parent" />
++        <PropertySet android:visibility="gone" />
++    </Constraint>
+ </ConstraintSet>
+\ No newline at end of file
+diff --git a/packages/SystemUI/res/xml/qqs_header.xml b/packages/SystemUI/res/xml/qqs_header.xml
+index 22f78338c..bd7641832 100644
+--- a/packages/SystemUI/res/xml/qqs_header.xml
++++ b/packages/SystemUI/res/xml/qqs_header.xml
+@@ -108,4 +108,14 @@
+             app:layout_constraintHorizontal_bias="1"
+         />
+     </Constraint>
++
++    <Constraint
++        android:id="@+id/coloros_notification_settings">
++        <Layout
++            android:layout_width="@dimen/qqs_coloros_settings_size"
++            android:layout_height="@dimen/qqs_coloros_settings_size"
++            app:layout_constraintEnd_toEndOf="@id/end_guide"
++            app:layout_constraintTop_toTopOf="parent" />
++        <PropertySet android:visibility="gone" />
++    </Constraint>
+ </ConstraintSet>
+diff --git a/packages/SystemUI/res/xml/qs_header.xml b/packages/SystemUI/res/xml/qs_header.xml
+index f7325ae70..51d107e09 100644
+--- a/packages/SystemUI/res/xml/qs_header.xml
++++ b/packages/SystemUI/res/xml/qs_header.xml
+@@ -101,4 +101,14 @@
+             />
+     </Constraint>
+ 
++    <Constraint
++        android:id="@+id/coloros_notification_settings">
++        <Layout
++            android:layout_width="@dimen/qqs_coloros_settings_size"
++            android:layout_height="@dimen/qqs_coloros_settings_size"
++            app:layout_constraintEnd_toEndOf="@id/end_guide"
++            app:layout_constraintTop_toTopOf="parent" />
++        <PropertySet android:visibility="gone" />
++    </Constraint>
++
+ </ConstraintSet>
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt b/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt
+index f6b2fc560..70d7cdef7 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/composefragment/QSFragmentCompose.kt
+@@ -18,6 +18,7 @@ package com.android.systemui.qs.composefragment
+ 
+ import android.annotation.SuppressLint
+ import android.content.Context
++import android.content.Intent
+ import android.content.res.Configuration
+ import android.database.ContentObserver
+ import android.graphics.Canvas
+@@ -36,6 +37,7 @@ import android.view.ViewGroup
+ import android.widget.FrameLayout
+ import androidx.annotation.VisibleForTesting
+ import androidx.compose.animation.core.tween
++import androidx.compose.foundation.LocalOverscrollFactory
+ import androidx.compose.foundation.ScrollState
+ import androidx.compose.foundation.isSystemInDarkTheme
+ import androidx.compose.foundation.layout.Arrangement.spacedBy
+@@ -61,6 +63,7 @@ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.CompositionLocalProvider
+ import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.SideEffect
+ import androidx.compose.runtime.derivedStateOf
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableFloatStateOf
+@@ -115,6 +118,7 @@ import com.android.compose.animation.scene.SceneTransitionLayoutState
+ import com.android.compose.animation.scene.content.state.TransitionState
+ import com.android.compose.animation.scene.rememberMutableSceneTransitionLayoutState
+ import com.android.compose.animation.scene.transitions
++import com.android.compose.gesture.effect.rememberColorOSOverscrollEffectFactory
+ import com.android.compose.gesture.gesturesDisabled
+ import com.android.compose.modifiers.height
+ import com.android.compose.modifiers.padding
+@@ -132,15 +136,20 @@ import com.android.systemui.dump.DumpManager
+ import com.android.systemui.initOnBackPressedDispatcherOwner
+ import com.android.systemui.keyboard.shortcut.ui.composable.InteractionsConfig
+ import com.android.systemui.keyboard.shortcut.ui.composable.ProvideShortcutHelperIndication
++import com.android.systemui.lifecycle.rememberViewModel
+ import com.android.systemui.lifecycle.repeatWhenAttached
+ import com.android.systemui.lifecycle.setSnapshotBinding
+ import com.android.systemui.log.table.TableLogBuffer
++import com.android.systemui.media.controls.domain.pipeline.MediaDataManager
++import com.android.systemui.media.controls.shared.model.MediaData
+ import com.android.systemui.media.controls.ui.view.MediaHost
++import com.android.systemui.media.dialog.MediaOutputDialogManager
+ import com.android.systemui.media.remedia.shared.flag.MediaControlsInComposeFlag
+ import com.android.systemui.media.remedia.ui.compose.Media
+ import com.android.systemui.media.remedia.ui.compose.MediaPresentationStyle
+ import com.android.systemui.media.remedia.ui.compose.MediaUiBehavior
+ import com.android.systemui.media.remedia.ui.viewmodel.MediaViewModel
++import com.android.systemui.plugins.ActivityStarter
+ import com.android.systemui.plugins.qs.QS
+ import com.android.systemui.plugins.qs.QSContainerController
+ import com.android.systemui.qs.composefragment.SceneKeys.QuickQuickSettings
+@@ -161,6 +170,8 @@ import com.android.systemui.qs.panels.ui.compose.EditMode
+ import com.android.systemui.qs.panels.ui.compose.LocalAxQsExpansionProgress
+ import com.android.systemui.qs.panels.ui.compose.QuickQuickSettings
+ import com.android.systemui.qs.panels.ui.compose.TileGrid
++import com.android.systemui.qs.panels.ui.compose.infinitegrid.InfiniteGridLayout
++import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalColorOSQsStyle
+ import com.android.systemui.qs.shared.ui.QuickSettings.Elements
+ import com.android.systemui.qs.ui.composable.QuickSettingsShade
+ import com.android.systemui.qs.ui.composable.QuickSettingsShade.systemGestureExclusionInShade
+@@ -168,6 +179,7 @@ import com.android.systemui.qs.ui.composable.QuickSettingsTheme
+ import com.android.systemui.res.R
+ import com.android.systemui.shade.ShadeDisplayAware
+ import com.android.systemui.shade.ShadeHeaderController
++import com.android.systemui.shade.domain.interactor.ShadeAnimationInteractor
+ import com.android.systemui.shade.ui.composable.WithStatusIconContext
+ import com.android.systemui.shade.ui.viewmodel.ShadeHeaderViewModel
+ import com.android.systemui.statusbar.phone.ui.TintedIconManager
+@@ -207,6 +219,7 @@ import com.android.systemui.qs.panels.ui.viewmodel.AxQsViewModel
+ import com.android.systemui.qs.panels.ui.viewmodel.toolbar.ToolbarViewModel
+ import com.android.systemui.window.domain.interactor.WindowRootViewBlurInteractor
+ import android.media.AudioManager
++import com.android.settingslib.volume.domain.interactor.AudioVolumeInteractor
+ import com.android.settingslib.volume.shared.model.AudioStream
+ import com.android.systemui.qs.tiles.ringer.LocalRingerSliderViewModel
+ import com.android.systemui.qs.tiles.ringer.RingerSliderViewModel
+@@ -232,6 +245,12 @@ constructor(
+     private val audioStreamSliderViewModelFactory: AudioStreamSliderViewModel.Factory,
+     private val shadeHeaderController: ShadeHeaderController,
+     private val tintedIconManagerFactory: TintedIconManager.Factory,
++    private val infiniteGridLayout: InfiniteGridLayout,
++    private val audioVolumeInteractor: AudioVolumeInteractor,
++    private val mediaDataManager: MediaDataManager,
++    private val activityStarter: ActivityStarter,
++    private val mediaOutputDialogManager: MediaOutputDialogManager,
++    private val shadeAnimationInteractor: ShadeAnimationInteractor,
+ ) : LifecycleFragment(), QS, Dumpable {
+ 
+     private val toolbarViewModel: ToolbarViewModel by lazy { toolbarViewModelFactory.create() }
+@@ -261,6 +280,15 @@ constructor(
+     private var bottomBarPositionInRoot = IntRect(IntOffset(0, 0), 0)
+     private var bottomContentPadding by mutableIntStateOf(0)
+     private var overlayHeaderHeightPx by mutableIntStateOf(0)
++    private var colorOSQsStyle by mutableStateOf(false)
++    private var colorOSContentFits by mutableStateOf(true)
++    private val colorOSMediaSessions = ColorOSMediaSessions()
++
++    private fun colorOSNoVerticalScroll(): Boolean =
++        colorOSQsStyle &&
++            colorOSContentFits &&
++            context?.resources?.configuration?.orientation != Configuration.ORIENTATION_LANDSCAPE
++
+     private val containerView: FrameLayoutTouchPassthrough?
+         get() = view as? FrameLayoutTouchPassthrough
+ 
+@@ -278,6 +306,12 @@ constructor(
+         lifecycleScope.launch { viewModel.activate() }
+         lifecycleScope.launch { toolbarViewModel.activate() }
+         lifecycleScope.launch { axQsViewModel.activate() }
++        mediaDataManager.addListener(colorOSMediaSessions)
++    }
++
++    override fun onDestroy() {
++        mediaDataManager.removeListener(colorOSMediaSessions)
++        super.onDestroy()
+     }
+ 
+     override fun onCreateView(
+@@ -302,11 +336,13 @@ constructor(
+         val canScrollQs =
+             object : CanScrollQs {
+                 override fun forward(): Boolean {
++                    if (colorOSNoVerticalScroll()) return isCustomizing
+                     return (scrollState.canScrollForward && viewModel.isQsFullyExpanded) ||
+                         isCustomizing
+                 }
+ 
+                 override fun backward(): Boolean {
++                    if (colorOSNoVerticalScroll()) return isCustomizing
+                     return (scrollState.canScrollBackward && viewModel.isQsFullyExpanded) ||
+                         isCustomizing
+                 }
+@@ -368,13 +404,18 @@ constructor(
+                             // by the composables.
+                             .thenIf(viewModel.showingMirror) { Modifier.gesturesDisabled() }
+                 ) {
++                    val colorOSStyle = axQsViewModel.colorOSStyle
++                    SideEffect { colorOSQsStyle = colorOSStyle }
+                     CompositionLocalProvider(
+                         LocalBlurEnabled provides blurEnabled,
+                         LocalRingerSliderViewModel provides ringerSliderViewModel,
++                        LocalColorOSQsStyle provides colorOSStyle,
+                     ) {
+                         WithStatusIconContext(tintedIconManagerFactory) {
+                             // Rebuild the scene layout when the QS style changes.
+-                            key(axQsViewModel.customStyle) { CollapsableQuickSettingsSTL() }
++                            key(axQsViewModel.customStyle, colorOSStyle) {
++                                CollapsableQuickSettingsSTL()
++                            }
+                         }
+                     }
+                 }
+@@ -405,7 +446,11 @@ constructor(
+                                 axFromQuickQuickSettingsToQuickSettings()
+                             } else {
+                                 quickQuickSettingsToQuickSettings(
+-                                    animateTilesExpansion = { viewModel.animateTilesExpansion }
++                                    animateTilesExpansion = {
++                                        viewModel.animateTilesExpansion && !colorOSQsStyle
++                                    },
++                                    fadeOutBrightnessSlider = { colorOSQsStyle },
++                                    pinQqsTiles = { colorOSQsStyle },
+                                 )
+                             }
+                         }
+@@ -510,7 +555,9 @@ constructor(
+                                     QuickSettingsElement(layoutState = sceneState)
+                                 }
+                             } else {
+-                                QuickSettingsElement(layoutState = sceneState)
++                                ColorOSOverscroll {
++                                    QuickSettingsElement(layoutState = sceneState)
++                                }
+                             }
+                         }
+                     }
+@@ -852,6 +899,14 @@ constructor(
+     ) {
+         val qqsPadding = viewModel.qqsHeaderHeight
+         val bottomPadding = viewModel.qqsBottomPadding
++        val colorOSHeaderExtra =
++            if (LocalColorOSQsStyle.current && qqsPadding > 0) {
++                with(LocalDensity.current) {
++                    dimensionResource(R.dimen.qqs_coloros_header_extra).roundToPx()
++                }
++            } else {
++                0
++            }
+         DisposableEffect(Unit) {
+             qqsVisible.value = true
+ 
+@@ -888,7 +943,9 @@ constructor(
+                             layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+                         }
+                         .padding(
+-                            top = { if (useOverlayShadeHeader()) 0 else qqsPadding },
++                            top = {
++                                if (useOverlayShadeHeader()) 0 else qqsPadding + colorOSHeaderExtra
++                            },
+                             bottom = { bottomPadding },
+                         )
+             ) {
+@@ -946,10 +1003,16 @@ constructor(
+                         }
+                     }
+                 } else if (viewModel.isQsEnabled) {
+-                    StockQuickQuickSettingsContent(
+-                        isListening = isListening,
+-                        layoutState = layoutState,
+-                    )
++                    if (LocalColorOSQsStyle.current) {
++                        val launchProgress by
++                            shadeAnimationInteractor.launchProgress.collectAsStateWithLifecycle()
++                        ColorOSCollapsedQuickSettings(isListening, { launchProgress })
++                    } else {
++                        StockQuickQuickSettingsContent(
++                            isListening = isListening,
++                            layoutState = layoutState,
++                        )
++                    }
+                 }
+             }
+             Spacer(modifier = Modifier.weight(1f))
+@@ -1101,17 +1164,111 @@ constructor(
+         }
+     }
+ 
++    @Composable
++    private fun ContentScope.ColorOSCollapsedQuickSettings(
++        isListening: () -> Boolean,
++        launchProgress: () -> Float,
++    ) {
++        val containerViewModel = viewModel.containerViewModel
++        ColorOSQuickQuickSettings(
++            tiles = containerViewModel.tileGridViewModel.tileViewModels,
++            infiniteGridLayout = infiniteGridLayout,
++            brightnessViewModel = containerViewModel.brightnessSliderViewModel,
++            audioVolumeInteractor = audioVolumeInteractor,
++            showMedia = viewModel.qqsMediaVisible && colorOSMediaSessions.current != null,
++            media = { mediaModifier -> ColorOSMedia(mediaModifier) },
++            mediaHost = { hostModifier ->
++                if (viewModel.qqsMediaVisible) {
++                    MediaObject(
++                        mediaHost = viewModel.qqsMediaHost,
++                        modifier = hostModifier.graphicsLayer { alpha = 0f },
++                        mediaViewModelFactory = viewModel.mediaViewModelFactory,
++                        mediaPresentationStyle = MediaPresentationStyle.Compressed,
++                        onSwipeToDismiss = viewModel::onMediaSwipeToDismiss,
++                        behavior = viewModel.qqsMediaUiBehavior,
++                        visible = isListening,
++                        location = Media.Location.SHADE,
++                        expansion = { 0f },
++                    )
++                }
++            },
++            listening = isListening,
++            modifier = Modifier.padding(horizontal = 23.dp),
++            glassAlpha = {
++                if (viewModel.isQsVisibleAndAnyShadeExpanded && !viewModel.isEditing) {
++                    viewModel.viewAlpha * colorOSLaunchGlassFade(launchProgress())
++                } else {
++                    0f
++                }
++            },
++            expansion = { viewModel.panelExpansionFraction },
++            onOpenDevices = {
++                activityStarter.postStartActivityDismissingKeyguard(
++                    Intent(Settings.ACTION_BLUETOOTH_SETTINGS),
++                    0,
++                )
++            },
++        )
++    }
++
++    @Composable
++    private fun ColorOSMedia(mediaModifier: Modifier) {
++        val data = colorOSMediaSessions.current ?: return
++        ColorOSMediaCard(
++            data = data,
++            artFill = axQsViewModel.colorOSMediaArtFill,
++            onOpen = { intent -> activityStarter.postStartActivityDismissingKeyguard(intent) },
++            onOutputSwitcher = ::showMediaOutput,
++            modifier = mediaModifier,
++        )
++    }
++
++    private fun showMediaOutput(mediaData: MediaData) {
++        val deviceIntent = mediaData.device?.intent
++        if (deviceIntent != null) {
++            if (deviceIntent.isActivity) {
++                activityStarter.postStartActivityDismissingKeyguard(deviceIntent)
++            }
++        } else {
++            mediaOutputDialogManager.createAndShow(
++                mediaData.packageName,
++                true,
++                null,
++                UserHandle.getUserHandleForUid(mediaData.appUid),
++                mediaData.token,
++                false,
++            )
++        }
++    }
++
++    @Composable
++    private fun ColorOSOverscroll(content: @Composable () -> Unit) {
++        val default = LocalOverscrollFactory.current
++        val colorOS = rememberColorOSOverscrollEffectFactory()
++        CompositionLocalProvider(
++            LocalOverscrollFactory provides if (LocalColorOSQsStyle.current) colorOS else default,
++            content = content,
++        )
++    }
++
+     /**
+-     * QS content of the default Android 17 style, as it was before the Mistify custom style. Emits
+-     * the scrolling content element and the pinned footer actions into the caller's Column.
++     * QS content of the default Android 17 style (or ColorOS style), as it was before the Mistify
++     * custom style. Emits the scrolling content element and the pinned footer actions into the
++     * caller's Column.
+      */
+     @Composable
+     private fun ContentScope.StockQuickSettingsContent(
+         layoutState: SceneTransitionLayoutState,
+         contentModifier: Modifier,
+     ) {
++        val launchProgress by shadeAnimationInteractor.launchProgress.collectAsStateWithLifecycle()
+         val qqsPadding = viewModel.qqsHeaderHeight
+-        val qsExtraPadding = dimensionResource(R.dimen.qs_panel_padding_top)
++        val colorOSHeader = LocalColorOSQsStyle.current && qqsPadding > 0
++        val qsExtraPadding =
++            dimensionResource(
++                if (colorOSHeader) R.dimen.qs_coloros_header_height
++                else R.dimen.qs_panel_padding_top
++            )
+         Element(Elements.QuickSettingsContent, modifier = contentModifier) {
+             // scrollState never changes
+             LaunchedEffect(Unit) {
+@@ -1146,12 +1303,24 @@ constructor(
+                             )
+                         }
+                         .onSizeChanged { viewModel.qsScrollHeight = it.height }
+-                        .verticalScroll(scrollState)
+-                        .padding(bottom = 8.dp)
++                        .verticalScroll(
++                            scrollState,
++                            enabled =
++                                !LocalColorOSQsStyle.current ||
++                                    !colorOSContentFits ||
++                                    LocalConfiguration.current.orientation ==
++                                        Configuration.ORIENTATION_LANDSCAPE,
++                        )
++                        .padding(bottom = ColorOSBottomPadding)
+                         .sysuiResTag(ResIdTags.qsScroll)
+             ) {
+                 val containerViewModel = viewModel.containerViewModel
+-                Spacer(modifier = Modifier.height { qqsPadding + qsExtraPadding.roundToPx() })
++                Spacer(
++                    modifier =
++                        Modifier.height {
++                            qqsPadding + (if (colorOSHeader) 0 else qsExtraPadding.roundToPx())
++                        }
++                )
+                 val BrightnessSlider: @Composable () -> Unit = {
+                     Element(Elements.BrightnessSlider, modifier = Modifier) {
+                         BrightnessSlider(viewModel, layoutState)
+@@ -1195,7 +1364,8 @@ constructor(
+                                 onSwipeToDismiss = viewModel::onMediaSwipeToDismiss,
+                                 behavior = viewModel.qsMediaUiBehavior,
+                                 visible = isListening,
+-                                location = Media.Location.QS,
++                                location =
++                                    com.android.systemui.media.remedia.ui.compose.Media.Location.QS,
+                                 expansion = { viewModel.expansionState.progress },
+                             )
+                         }
+@@ -1210,23 +1380,113 @@ constructor(
+                                 end = qsHorizontalMargin(),
+                             )
+                 ) {
+-                    QuickSettingsLayout(
+-                        brightness =
+-                            if (viewModel.isBrightnessSliderVisible) {
+-                                BrightnessSlider
++                    if (LocalColorOSQsStyle.current) {
++                        val density = LocalDensity.current
++                        val colorOSAvailableHeight =
++                            if (viewModel.qsScrollHeight > 0) {
++                                with(density) {
++                                    (viewModel.qsScrollHeight -
++                                            qqsPadding -
++                                            qsExtraPadding.roundToPx() -
++                                            QuickSettingsShade.Dimensions.VerticalPadding
++                                                .roundToPx() -
++                                            ColorOSBottomPadding.roundToPx())
++                                        .toDp()
++                                }
+                             } else {
+-                                {}
+-                            },
+-                        tiles = TileGrid,
+-                        media = Media,
+-                        mediaInRow = viewModel.qsMediaInRow,
+-                    )
++                                Dp.Unspecified
++                            }
++                        Box {
++                            GridAnchor()
++                            ColorOSQuickSettingsLayout(
++                                tiles = containerViewModel.tileGridViewModel.tileViewModels,
++                                gridLayout = containerViewModel.tileGridViewModel.gridLayout,
++                                infiniteGridLayout = infiniteGridLayout,
++                                brightnessViewModel = containerViewModel.brightnessSliderViewModel,
++                                audioVolumeInteractor = audioVolumeInteractor,
++                                showMedia =
++                                    viewModel.qsMediaVisible &&
++                                        colorOSMediaSessions.current != null,
++                                mediaHost = { hostModifier ->
++                                    if (viewModel.qsMediaVisible) {
++                                        MediaObject(
++                                            mediaHost = viewModel.qsMediaHost,
++                                            modifier = hostModifier.graphicsLayer { alpha = 0f },
++                                            mediaViewModelFactory = viewModel.mediaViewModelFactory,
++                                            mediaPresentationStyle =
++                                                MediaPresentationStyle.Compressed,
++                                            onSwipeToDismiss = viewModel::onMediaSwipeToDismiss,
++                                            behavior = viewModel.qsMediaUiBehavior,
++                                            visible = isListening,
++                                            location =
++                                                com.android.systemui.media.remedia.ui.compose.Media
++                                                    .Location
++                                                    .QS,
++                                            expansion = { 0f },
++                                        )
++                                    }
++                                },
++                                media = { mediaModifier -> ColorOSMedia(mediaModifier) },
++                                listening = isListening,
++                                modifier = Modifier.padding(horizontal = 23.dp),
++                                availableHeight = colorOSAvailableHeight,
++                                onFitChanged = { colorOSContentFits = it },
++                                headerHeight = if (colorOSHeader) qsExtraPadding else 0.dp,
++                                header = {
++                                    val editButton =
++                                        rememberViewModel("ColorOSHeaderEdit") {
++                                            viewModel.editModeButtonViewModelFactory.create()
++                                        }
++                                    val settings by
++                                        viewModel.footerActionsViewModel.settings
++                                            .collectAsStateWithLifecycle(null)
++                                    ColorOSHeaderButtons(
++                                        onEdit = { editButton.onButtonClick() },
++                                        onSettings = settings?.onClick,
++                                        onEditLongClick = settings?.onLongClick,
++                                        onSettingsLongClick =
++                                            viewModel.footerActionsViewModel.power?.onClick,
++                                    )
++                                },
++                                onOpenDevices = {
++                                    activityStarter.postStartActivityDismissingKeyguard(
++                                        Intent(Settings.ACTION_BLUETOOTH_SETTINGS),
++                                        0,
++                                    )
++                                },
++                                expansion = { viewModel.panelExpansionFraction },
++                                glassAlpha = {
++                                    if (viewModel.isQsVisibleAndAnyShadeExpanded &&
++                                        !viewModel.isEditing
++                                    ) {
++                                        viewModel.viewAlpha * colorOSLaunchGlassFade(launchProgress)
++                                    } else {
++                                        0f
++                                    }
++                                },
++                            )
++                        }
++                    } else {
++                        QuickSettingsLayout(
++                            brightness =
++                                if (viewModel.isBrightnessSliderVisible) {
++                                    BrightnessSlider
++                                } else {
++                                    {}
++                                },
++                            tiles = TileGrid,
++                            media = Media,
++                            mediaInRow = viewModel.qsMediaInRow,
++                        )
++                    }
+                 }
+             }
+         }
+-        QuickSettingsTheme {
+-            Element(Elements.FooterActions, Modifier.sysuiResTag(ResIdTags.qsFooterActions)) {
+-                FooterActions(viewModel = viewModel.footerActionsViewModel)
++        if (!LocalColorOSQsStyle.current) {
++            QuickSettingsTheme {
++                Element(Elements.FooterActions, Modifier.sysuiResTag(ResIdTags.qsFooterActions)) {
++                    FooterActions(viewModel = viewModel.footerActionsViewModel)
++                }
+             }
+         }
+     }
+@@ -2035,3 +2295,5 @@ private data class QsBrightnessSettings(
+     val sliderAtTop: Boolean,
+     val showSlider: Int,
+ )
++
++private val ColorOSBottomPadding = 8.dp
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/composefragment/ui/FromQuickQuickSettingsToQuickSettings.kt b/packages/SystemUI/src/com/android/systemui/qs/composefragment/ui/FromQuickQuickSettingsToQuickSettings.kt
+index ba7aa0e8a..d515efabb 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/composefragment/ui/FromQuickQuickSettingsToQuickSettings.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/composefragment/ui/FromQuickQuickSettingsToQuickSettings.kt
+@@ -16,12 +16,17 @@
+ 
+ package com.android.systemui.qs.composefragment.ui
+ 
++import androidx.compose.animation.core.FastOutLinearInEasing
+ import com.android.compose.animation.scene.TransitionBuilder
+ import com.android.systemui.qs.composefragment.SceneKeys
+ import com.android.systemui.qs.shared.ui.QuickSettings.Elements
+ 
++private const val QQS_BRIGHTNESS_FADE_END = 0.3f
++
+ fun TransitionBuilder.quickQuickSettingsToQuickSettings(
+-    animateTilesExpansion: () -> Boolean = { true }
++    animateTilesExpansion: () -> Boolean = { true },
++    fadeOutBrightnessSlider: () -> Boolean = { false },
++    pinQqsTiles: () -> Boolean = { false },
+ ) {
+ 
+     fractionRange(start = 0.43f) { fade(Elements.QuickSettingsContent) }
+@@ -31,12 +36,20 @@ fun TransitionBuilder.quickQuickSettingsToQuickSettings(
+     anchoredTranslate(Elements.QuickSettingsContent, Elements.GridAnchor)
+ 
+     sharedElement(Elements.TileElementMatcher, enabled = animateTilesExpansion())
+-    sharedElement(Elements.BrightnessSlider)
+-
+-    // This will animate between 0f (QQS) and 0.5, fading in the QQS tiles when coming back
+-    // from non first page QS. The QS content ends fading out at 0.43f, so there's a brief
+-    // overlap, but because they are really faint, it looks better than complete black without
+-    // overlap.
+-    fractionRange(end = 0.5f) { fade(SceneKeys.QqsTileElementMatcher) }
+-    anchoredTranslate(SceneKeys.QqsTileElementMatcher, Elements.GridAnchor)
++    if (fadeOutBrightnessSlider()) {
++        fractionRange(end = QQS_BRIGHTNESS_FADE_END, easing = FastOutLinearInEasing) {
++            fade(Elements.BrightnessSlider)
++        }
++    } else {
++        sharedElement(Elements.BrightnessSlider)
++    }
++
++    if (!pinQqsTiles()) {
++        // This will animate between 0f (QQS) and 0.5, fading in the QQS tiles when coming back
++        // from non first page QS. The QS content ends fading out at 0.43f, so there's a brief
++        // overlap, but because they are really faint, it looks better than complete black without
++        // overlap.
++        fractionRange(end = 0.5f) { fade(SceneKeys.QqsTileElementMatcher) }
++        anchoredTranslate(SceneKeys.QqsTileElementMatcher, Elements.GridAnchor)
++    }
+ }
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/composefragment/viewmodel/QSFragmentComposeViewModel.kt b/packages/SystemUI/src/com/android/systemui/qs/composefragment/viewmodel/QSFragmentComposeViewModel.kt
+index 23695478f..7b8626463 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/composefragment/viewmodel/QSFragmentComposeViewModel.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/composefragment/viewmodel/QSFragmentComposeViewModel.kt
+@@ -62,6 +62,7 @@ import com.android.systemui.qs.panels.domain.interactor.TileSquishinessInteracto
+ import com.android.systemui.qs.panels.ui.viewmodel.InFirstPageViewModel
+ import com.android.systemui.qs.panels.ui.viewmodel.MediaInRowInLandscapeViewModel
+ import com.android.systemui.qs.panels.ui.viewmodel.QuickQuickSettingsViewModel
++import com.android.systemui.qs.panels.ui.viewmodel.toolbar.EditModeButtonViewModel
+ import com.android.systemui.qs.ui.viewmodel.QuickSettingsContainerViewModel
+ import com.android.systemui.res.R
+ import com.android.systemui.scene.shared.model.Overlays
+@@ -118,6 +119,7 @@ constructor(
+     @Assisted private val lifecycleScope: LifecycleCoroutineScope,
+     private val mediaCarouselInteractor: MediaCarouselInteractor,
+     val mediaViewModelFactory: MediaViewModel.Factory,
++    val editModeButtonViewModelFactory: EditModeButtonViewModel.Factory,
+     shadeStatusBarComponentsInteractor: ShadeStatusBarComponentsInteractor,
+ ) : Dumpable, ExclusiveActivatable() {
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/footer/ui/viewmodel/FooterActionsButtonViewModel.kt b/packages/SystemUI/src/com/android/systemui/qs/footer/ui/viewmodel/FooterActionsButtonViewModel.kt
+index 120808b77..ffd9a9a89 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/footer/ui/viewmodel/FooterActionsButtonViewModel.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/footer/ui/viewmodel/FooterActionsButtonViewModel.kt
+@@ -38,6 +38,9 @@ sealed interface FooterActionsButtonViewModel {
+     val backgroundColorFallback: Int
+     val onClick: (Expandable) -> Unit
+ 
++    /** Optional long-press handler. */
++    val onLongClick: ((Expandable) -> Unit)? get() = null
++
+     data class UserSwitcherViewModel(
+         override val icon: Icon,
+         override val onClick: (Expandable) -> Unit,
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/panels/data/repository/AxQsSettingsRepository.kt b/packages/SystemUI/src/com/android/systemui/qs/panels/data/repository/AxQsSettingsRepository.kt
+index 8c6b50dad..e9de238c5 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/panels/data/repository/AxQsSettingsRepository.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/panels/data/repository/AxQsSettingsRepository.kt
+@@ -101,6 +101,15 @@ constructor(
+             .distinctUntilChanged()
+             .stateIn(applicationScope, SharingStarted.Eagerly, false)
+ 
++    val colorOSStyle: StateFlow<Boolean> =
++        intSetting(QS_STYLE, QS_STYLE_STOCK)
++            .map { it == QS_STYLE_COLOROS }
++            .distinctUntilChanged()
++            .stateIn(applicationScope, SharingStarted.Eagerly, false)
++
++    val colorOSMediaArtFill: StateFlow<Boolean> =
++        boolSetting(COLOROS_MEDIA_ART_FILL, false)
++
+     val panelMode: StateFlow<AxQsPanelMode> =
+         intSetting(PANEL_MODE, AxQsPanelMode.TOGETHER.settingValue)
+             .map(AxQsPanelMode::fromSetting)
+@@ -512,6 +521,8 @@ constructor(
+         const val QS_STYLE = "ax_qs_style"
+         const val QS_STYLE_STOCK = 0
+         const val QS_STYLE_CUSTOM = 1
++        const val QS_STYLE_COLOROS = 2
++        const val COLOROS_MEDIA_ART_FILL = "qs_coloros_media_art_fill"
+         const val PANEL_MODE = "ax_qs_panel_mode"
+         const val QUICK_PANEL_ON_LEFT = "ax_qs_quick_panel_on_left"
+         const val PORTRAIT_QQS_CONTROL_COLUMNS = "ax_qqs_control_columns"
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/BounceableInfo.kt b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/BounceableInfo.kt
+index b80e6b403..c58360aef 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/BounceableInfo.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/BounceableInfo.kt
+@@ -37,13 +37,14 @@ fun List<BounceableTileViewModel>.bounceableInfo(
+     columns: Int,
+     isFirstInRow: Boolean,
+     isLastInRow: Boolean,
++    bouncesContainer: (Int) -> Boolean = { true },
+ ): BounceableInfo {
+     // A tile may be the last in the row without being on the last column
+     val onLastColumn = sizedTile.onLastColumn(column, columns)
+ 
+     // Only look for neighbor bounceables if they are on the same row
+-    val previousTile = getOrNull(index - 1)?.takeIf { !isFirstInRow }
+-    val nextTile = getOrNull(index + 1)?.takeIf { !isLastInRow }
++    val previousTile = getOrNull(index - 1)?.takeIf { !isFirstInRow && bouncesContainer(index - 1) }
++    val nextTile = getOrNull(index + 1)?.takeIf { !isLastInRow && bouncesContainer(index + 1) }
+ 
+     return BounceableInfo(this[index], previousTile, nextTile, !onLastColumn)
+ }
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/EditMode.kt b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/EditMode.kt
+index e990d9d11..571f1d175 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/EditMode.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/EditMode.kt
+@@ -23,10 +23,16 @@ import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.getValue
+ import androidx.compose.ui.Modifier
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import com.android.systemui.qs.composefragment.ColorOSEditor
++import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalColorOSQsStyle
+ import com.android.systemui.qs.panels.ui.viewmodel.EditModeViewModel
+ 
+ @Composable
+ fun EditMode(viewModel: EditModeViewModel, modifier: Modifier = Modifier) {
++    if (LocalColorOSQsStyle.current) {
++        ColorOSEditor(viewModel, modifier)
++        return
++    }
+     val gridLayout by viewModel.gridLayout.collectAsStateWithLifecycle()
+     val tiles by viewModel.tiles.collectAsStateWithLifecycle(emptyList())
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/PaginatedGridLayout.kt b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/PaginatedGridLayout.kt
+index b82d25972..70ecebe5f 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/PaginatedGridLayout.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/PaginatedGridLayout.kt
+@@ -17,11 +17,13 @@
+ package com.android.systemui.qs.panels.ui.compose
+ 
+ import androidx.compose.foundation.layout.Arrangement.spacedBy
++import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.PaddingValues
+ import androidx.compose.foundation.layout.Row
+ import androidx.compose.foundation.layout.Spacer
+ import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.layout.requiredHeight
+ import androidx.compose.foundation.layout.wrapContentWidth
+ import androidx.compose.foundation.pager.HorizontalPager
+@@ -49,6 +51,11 @@ import com.android.systemui.lifecycle.rememberViewModel
+ import com.android.systemui.qs.panels.dagger.PaginatedBaseLayoutType
+ import com.android.systemui.qs.panels.ui.compose.Dimensions.FooterHeight
+ import com.android.systemui.qs.panels.ui.compose.Dimensions.InterPageSpacing
++import com.android.systemui.qs.panels.ui.compose.infinitegrid.ColorOSGridColumns
++import com.android.systemui.qs.panels.ui.compose.infinitegrid.ColorOSGridFooterHeight
++import com.android.systemui.qs.panels.ui.compose.infinitegrid.ColorOSGridHeadroom
++import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalColorOSGridRows
++import com.android.systemui.qs.panels.ui.compose.infinitegrid.LocalColorOSQsStyle
+ import com.android.systemui.qs.panels.ui.compose.toolbar.EditModeButton
+ import com.android.systemui.qs.panels.ui.viewmodel.PaginatedGridViewModel
+ import com.android.systemui.qs.panels.ui.viewmodel.TileViewModel
+@@ -78,10 +85,17 @@ constructor(
+                 delegateGridLayout.viewModelFactory.create()
+             }
+ 
+-        val rows = integerResource(R.integer.quick_settings_paginated_grid_num_rows)
++        val colorOSStyle = LocalColorOSQsStyle.current
++        val rows =
++            if (colorOSStyle) LocalColorOSGridRows.current
++            else integerResource(R.integer.quick_settings_paginated_grid_num_rows)
+         val pages =
+-            remember(tiles, rows, *delegateGridViewModel.pageKeys) {
+-                delegateGridViewModel.splitIntoPages(tiles, rows)
++            remember(tiles, rows, colorOSStyle, *delegateGridViewModel.pageKeys) {
++                if (colorOSStyle) {
++                    tiles.chunked(rows * ColorOSGridColumns)
++                } else {
++                    delegateGridViewModel.splitIntoPages(tiles, rows)
++                }
+             }
+ 
+         val pagerState = rememberPagerState(0) { pages.size }
+@@ -111,7 +125,12 @@ constructor(
+                 } else {
+                     0.dp
+                 }
+-            val contentPadding = PaddingValues(horizontal = contentPaddingValue)
++            val contentPadding =
++                PaddingValues(
++                    start = contentPaddingValue,
++                    end = contentPaddingValue,
++                    top = if (colorOSStyle) ColorOSGridHeadroom else 0.dp,
++                )
+             val nestedScrollConnection =
+                 remember(viewModel) {
+                     object : NestedScrollConnection {
+@@ -160,7 +179,7 @@ constructor(
+ }
+ 
+ private object Dimensions {
+-    val FooterHeight = 48.dp
++    val FooterHeight = ColorOSGridFooterHeight
+     val InterPageSpacing = 16.dp
+ }
+ 
+@@ -172,6 +191,24 @@ private fun FooterBar(
+     editButtonViewModelFactory: EditModeButtonViewModel.Factory,
+     isVisible: () -> Boolean = { true },
+ ) {
++    if (LocalColorOSQsStyle.current) {
++        Box(
++            modifier = Modifier.requiredHeight(FooterHeight).fillMaxWidth().padding(top = 4.5.dp),
++            contentAlignment = Alignment.TopCenter,
++        ) {
++            PagerDots(
++                pagerState = pagerState,
++                activeColor = MaterialTheme.colorScheme.onSurface,
++                nonActiveColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .4f),
++                dotSize = 7.5.dp,
++                spaceSize = 8.5.dp,
++                showArrows = false,
++                clickToCyclePages = true,
++                roundDots = true,
++            )
++        }
++        return
++    }
+     val editButtonViewModel =
+         rememberViewModel(traceName = "PaginatedGridLayout-editButtonViewModel") {
+             editButtonViewModelFactory.create()
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/CommonTile.kt b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/CommonTile.kt
+index 6db03f5f1..294a400a2 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/CommonTile.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/CommonTile.kt
+@@ -23,22 +23,34 @@ import android.graphics.drawable.Drawable
+ import android.text.TextUtils
+ import androidx.annotation.VisibleForTesting
+ import androidx.compose.animation.animateColorAsState
++import androidx.compose.animation.core.Animatable as ComposeAnimatable
++import androidx.compose.animation.core.CubicBezierEasing
++import androidx.compose.animation.core.animateFloatAsState
++import androidx.compose.animation.core.spring
++import androidx.compose.animation.core.tween
+ import androidx.compose.animation.graphics.res.animatedVectorResource
+ import androidx.compose.animation.graphics.res.rememberAnimatedVectorPainter
+ import androidx.compose.animation.graphics.vector.AnimatedImageVector
+ import androidx.compose.foundation.Image
+ import androidx.compose.foundation.basicMarquee
++import androidx.compose.foundation.border
+ import androidx.compose.foundation.combinedClickable
++import androidx.compose.foundation.interaction.InteractionSource
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.IntrinsicSize
+ import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.aspectRatio
+ import androidx.compose.foundation.layout.fillMaxHeight
+ import androidx.compose.foundation.layout.fillMaxWidth
+ import androidx.compose.foundation.layout.height
+ import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.layout.size
+ import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.layout.widthIn
++import androidx.compose.foundation.layout.wrapContentHeight
++import androidx.compose.foundation.shape.CircleShape
+ import androidx.compose.foundation.shape.RoundedCornerShape
+ import androidx.compose.foundation.text.BasicText
+ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+@@ -47,6 +59,8 @@ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.ReadOnlyComposable
++import androidx.compose.runtime.State
++import androidx.compose.runtime.compositionLocalOf
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.key
+ import androidx.compose.runtime.mutableIntStateOf
+@@ -68,14 +82,18 @@ import androidx.compose.ui.graphics.ColorFilter
+ import androidx.compose.ui.graphics.ColorProducer
+ import androidx.compose.ui.graphics.CompositingStrategy
+ import androidx.compose.ui.graphics.DefaultAlpha
++import androidx.compose.ui.graphics.SolidColor
+ import androidx.compose.ui.graphics.TransformOrigin
+ import androidx.compose.ui.graphics.drawscope.DrawScope
+ import androidx.compose.ui.graphics.graphicsLayer
++import androidx.compose.ui.graphics.luminance
+ import androidx.compose.ui.graphics.painter.Painter
+ import androidx.compose.ui.layout.ContentScale
+ import androidx.compose.ui.layout.Layout
++import androidx.compose.ui.layout.layout
+ import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.res.dimensionResource
++import androidx.compose.ui.res.painterResource
+ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.semantics.Role
+ import androidx.compose.ui.semantics.clearAndSetSemantics
+@@ -85,9 +103,15 @@ import androidx.compose.ui.semantics.semantics
+ import androidx.compose.ui.semantics.stateDescription
+ import androidx.compose.ui.semantics.toggleableState
+ import androidx.compose.ui.text.TextStyle
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.style.Hyphens
++import androidx.compose.ui.text.style.TextAlign
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.Constraints
+ import androidx.compose.ui.unit.Dp
+ import androidx.compose.ui.unit.LayoutDirection
+ import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
+ import com.android.compose.modifiers.size
+ import com.android.compose.modifiers.thenIf
+ import com.android.compose.ui.graphics.painter.rememberDrawablePainter
+@@ -95,6 +119,10 @@ import com.android.systemui.common.shared.model.Icon
+ import com.android.systemui.common.ui.compose.Icon
+ import com.android.systemui.common.ui.compose.load
+ import com.android.systemui.compose.modifiers.sysuiResTag
++import com.android.systemui.cos.CosSpotLightSmall
++import com.android.systemui.cos.cosPress
++import com.android.systemui.cos.cosSpotLight
++import com.android.systemui.cos.cosTileLottie
+ import com.android.systemui.flags.DesktopSizing
+ import com.android.systemui.qs.panels.ui.compose.infinitegrid.CommonTileDefaults.SideIconHeight
+ import com.android.systemui.qs.panels.ui.compose.infinitegrid.CommonTileDefaults.SideIconWidth
+@@ -115,6 +143,198 @@ private const val TEST_TAG_TOGGLE = "qs_tile_toggle_target"
+ private const val TEST_TAG_SMALL = "qs_tile_small"
+ private const val TEST_TAG_LARGE = "qs_tile_large"
+ 
++/** White of an active ColorOS bubble on a dark panel, a touch short of opaque. */
++internal val ColorOSActiveFill = Color(0xF2FFFFFF)
++
++/** White fill of the ColorOS sliders, which lets a little of the glass show through. */
++internal val ColorOSSliderFill = Color(0xF7FFFFFF)
++
++/**
++ * Glass rim of ColorOS tiles, lit from the top left and bottom right with sides fading out.
++ */
++internal val ColorOSTileRim =
++    Brush.linearGradient(
++        0f to Color.White.copy(alpha = 0.30f),
++        0.3f to Color.White.copy(alpha = 0.05f),
++        0.7f to Color.White.copy(alpha = 0.05f),
++        1f to Color.White.copy(alpha = 0.22f),
++    )
++
++internal val ColorOSTileRimLight = SolidColor(Color.White.copy(alpha = 0.95f))
++
++@Composable
++internal fun colorOSTileRim(): Brush =
++    if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) ColorOSTileRim
++    else ColorOSTileRimLight
++
++internal val LocalColorOSTileSize = compositionLocalOf { CommonTileDefaults.ColorOSTileHeight }
++
++internal fun Modifier.capHeightToWidth(iconHeight: Dp, labelHeight: Dp = 0.dp): Modifier =
++    layout { measurable, constraints ->
++        val width = constraints.maxWidth
++        val height = minOf(iconHeight.roundToPx(), width) + labelHeight.roundToPx()
++        val placeable = measurable.measure(Constraints.fixed(width, height))
++        layout(width, height) { placeable.place(0, 0) }
++    }
++
++@Composable
++fun ClassicTileContent(
++    label: String,
++    secondaryLabel: String?,
++    iconProvider: Context.() -> Icon,
++    colors: TileColors,
++    labelHide: Boolean,
++    modifier: Modifier = Modifier,
++    rim: Brush? = null,
++    glass: Boolean = false,
++    chevron: Boolean = false,
++    pressSource: InteractionSource? = null,
++    lottieSpec: String? = null,
++    active: Boolean = false,
++) {
++    val iconShape = CircleShape
++    val onGlass = glass
++    val colorOS = rim != null
++    val animatedColor by animateToggleColor(colors.background, colorOS, "QSTileCircleBgColor")
++    val glassBubbleAlpha by
++        animateToggleFloat(if (onGlass && active) 1f else 0f, colorOS, "QSTileGlassBubble")
++    val pop = remember { ComposeAnimatable(1f) }
++    var popActive by remember { mutableStateOf(active) }
++    LaunchedEffect(active) {
++        if (!colorOS || popActive == active) return@LaunchedEffect
++        popActive = active
++        pop.snapTo(ColorOSPopFrom)
++        pop.animateTo(1f, spring(dampingRatio = ColorOSPopDamping, stiffness = ColorOSPopStiffness))
++    }
++
++    val iconBoxSize = CommonTileDefaults.TileHeight
++    val iconSize = CommonTileDefaults.LargeTileIconSize
++    val spotLightModifier =
++        if (rim != null) {
++            Modifier.cosSpotLight(iconShape, CosSpotLightSmall)
++        } else {
++            Modifier
++        }
++
++    Column(
++        verticalArrangement = Arrangement.Top,
++        horizontalAlignment = Alignment.CenterHorizontally,
++        modifier = modifier.fillMaxWidth(),
++    ) {
++        Box(
++            modifier = Modifier
++                .widthIn(max = iconBoxSize)
++                .fillMaxWidth()
++                .aspectRatio(1f)
++                .let { if (pressSource != null) it.cosPress(pressSource) else it }
++                .then(
++                    if (onGlass) {
++                        Modifier.clip(iconShape)
++                            .colorOSGlassBlur(
++                                iconShape,
++                                if (active) colorOSGlassActiveTileMaterial()
++                                else colorOSGlassTileMaterial(),
++                            )
++                            .drawBehind {
++                                if (glassBubbleAlpha > 0f) {
++                                    drawRect(color = animatedColor, alpha = glassBubbleAlpha)
++                                }
++                            }
++                    } else {
++                        Modifier.clip(iconShape)
++                            .drawBehind { drawRect(color = animatedColor) }
++                            .thenIf(rim != null) {
++                                Modifier.border(width = 1.dp, brush = rim!!, shape = iconShape)
++                            }
++                    }
++                )
++                .then(spotLightModifier),
++            contentAlignment = Alignment.Center,
++        ) {
++            val animated =
++                cosTileLottie(
++                    spec = lottieSpec,
++                    active = active,
++                    offColor = MaterialTheme.colorScheme.onSurface,
++                    onColor = colors.icon,
++                    size = iconSize,
++                )
++            if (!animated) {
++                SmallTileContent(
++                    iconProvider = iconProvider,
++                    color = colors.icon,
++                    size = { iconSize },
++                    modifier =
++                        Modifier.align(Alignment.Center).thenIf(colorOS) {
++                            Modifier.graphicsLayer {
++                                scaleX = pop.value
++                                scaleY = pop.value
++                            }
++                        },
++                    eased = colorOS,
++                )
++            }
++        }
++
++        if (!labelHide) {
++            val animatedLabelColor by animateColorAsState(colors.classicLabel, label = "QSTileLabelColor")
++            val animatedSecondaryLabelColor by
++                animateColorAsState(colors.classicSecondaryLabel, label = "QSTileSecondaryLabelColor")
++            val colorOSLabels = LocalColorOSQsStyle.current
++            val labels: @Composable () -> Unit = {
++                TileLabel(
++                    text = label,
++                    maxLines = if (colorOSLabels) 2 else 1,
++                    color = { animatedLabelColor },
++                    style = MaterialTheme.typography.labelMedium.copy(
++                        fontWeight = FontWeight.SemiBold,
++                        textAlign = TextAlign.Center,
++                        hyphens = Hyphens.Auto,
++                        lineHeight =
++                            if (colorOSLabels) CommonTileDefaults.ColorOSLabelLineHeight
++                            else MaterialTheme.typography.labelMedium.lineHeight,
++                    ),
++                    modifier = Modifier
++                        .thenIf(colorOSLabels) {
++                            Modifier.wrapContentHeight(Alignment.Top, unbounded = true)
++                        }
++                        .padding(top = 4.dp)
++                        .fillMaxWidth(),
++                )
++                if (!colorOSLabels && !TextUtils.isEmpty(secondaryLabel)) {
++                    TileLabel(
++                        text = secondaryLabel ?: "",
++                        color = { animatedSecondaryLabelColor },
++                        style = MaterialTheme.typography.labelSmall.copy(
++                            fontWeight = FontWeight.Normal,
++                            textAlign = TextAlign.Center,
++                            hyphens = Hyphens.Auto,
++                        ),
++                        modifier = Modifier.fillMaxWidth(),
++                    )
++                }
++            }
++            if (chevron) {
++                Row(
++                    modifier = Modifier.fillMaxWidth(),
++                    horizontalArrangement = Arrangement.Center,
++                    verticalAlignment = Alignment.CenterVertically,
++                ) {
++                    Column(Modifier.weight(1f, fill = false).width(IntrinsicSize.Max)) { labels() }
++                    Image(
++                        painter = painterResource(R.drawable.ic_coloros_tile_chevron),
++                        contentDescription = null,
++                        colorFilter = ColorFilter.tint(animatedSecondaryLabelColor),
++                        modifier = Modifier.padding(start = 1.dp).size(10.dp),
++                    )
++                }
++            } else {
++                labels()
++            }
++        }
++    }
++}
++
+ @Composable
+ fun LargeTileContent(
+     label: String,
+@@ -130,11 +350,20 @@ fun LargeTileContent(
+     textScale: () -> Float = { 1f },
+     toggleClick: (() -> Unit)? = null,
+     onLongClick: (() -> Unit)? = null,
++    lottieSpec: String? = null,
++    active: Boolean = false,
++    labelMaxLines: Int = 1,
+ ) {
+     val isDualTarget = toggleClick != null
++    val colorOSStyle = LocalColorOSQsStyle.current
+     Row(
+         verticalAlignment = Alignment.CenterVertically,
+-        horizontalArrangement = tileHorizontalArrangement(),
++        horizontalArrangement =
++            if (colorOSStyle) {
++                Arrangement.spacedBy(space = CommonTileDefaults.ColorOSPillArrangementPadding)
++            } else {
++                tileHorizontalArrangement()
++            },
+         modifier = modifier,
+     ) {
+         // Icon
+@@ -142,12 +371,37 @@ fun LargeTileContent(
+         val animatedBackgroundColor by
+             animateColorAsState(colors.iconBackground, label = "QSTileDualTargetBackgroundColor")
+         val focusBorderColor = MaterialTheme.colorScheme.secondary
++        val onGlass = colorOSStyle && LocalColorOSGlassBlur.current != null
++        val glassMaterial = colorOSGlassActiveTileMaterial()
++        val glassBubbleAlpha by
++            animateFloatAsState(if (onGlass && active) 1f else 0f, label = "QSTileGlassBubble")
++        val glassBlurModifier =
++            if (onGlass && active) Modifier.colorOSGlassBlur(iconShape, glassMaterial)
++            else Modifier
+         Box(
+             modifier =
+                 Modifier.size(CommonTileDefaults.ToggleTargetSize).thenIf(isDualTarget) {
+                     Modifier.borderOnFocus(color = focusBorderColor, iconShape.topEnd)
+                         .clip(iconShape)
+-                        .drawBehind { drawRect(animatedBackgroundColor) }
++                        .then(glassBlurModifier)
++                        .drawBehind {
++                            if (onGlass) {
++                                if (!active) {
++                                    drawRect(animatedBackgroundColor)
++                                }
++                                if (glassBubbleAlpha > 0f) {
++                                    drawRect(
++                                        color = animatedBackgroundColor,
++                                        alpha = glassBubbleAlpha,
++                                    )
++                                }
++                            } else {
++                                drawRect(animatedBackgroundColor)
++                            }
++                        }
++                        .thenIf(colorOSStyle && !onGlass) {
++                            Modifier.border(width = 1.dp, brush = ColorOSTileRim, shape = iconShape)
++                        }
+                         // apply the squish effect after the bg is drawn
+                         .verticalSquish(squishiness)
+                         .combinedClickable(
+@@ -170,12 +424,23 @@ fun LargeTileContent(
+                         }
+                 }
+         ) {
+-            SmallTileContent(
+-                iconProvider = iconProvider,
+-                color = colors.icon,
+-                size = { CommonTileDefaults.LargeTileIconSize },
+-                modifier = Modifier.align(Alignment.Center),
+-            )
++            val animated =
++                colorOSStyle &&
++                    cosTileLottie(
++                        spec = lottieSpec,
++                        active = active,
++                        offColor = MaterialTheme.colorScheme.onSurface,
++                        onColor = colors.icon,
++                        size = CommonTileDefaults.LargeTileIconSize,
++                    )
++            if (!animated) {
++                SmallTileContent(
++                    iconProvider = iconProvider,
++                    color = colors.icon,
++                    size = { CommonTileDefaults.LargeTileIconSize },
++                    modifier = Modifier.align(Alignment.Center),
++                )
++            }
+         }
+ 
+         // Labels
+@@ -185,6 +450,7 @@ fun LargeTileContent(
+             colors = colors,
+             accessibilityUiState = accessibilityUiState,
+             isVisible = isVisible,
++            labelMaxLines = labelMaxLines,
+             modifier = Modifier.weight(1f).bounceScale(TransformOrigin(0f, .5f), textScale),
+         )
+ 
+@@ -207,6 +473,7 @@ fun LargeTileLabels(
+     modifier: Modifier = Modifier,
+     isVisible: () -> Boolean = { true },
+     accessibilityUiState: AccessibilityUiState? = null,
++    labelMaxLines: Int = 1,
+ ) {
+     val animatedLabelColor by animateColorAsState(colors.label, label = "QSTileLabelColor")
+     val animatedSecondaryLabelColor by
+@@ -214,9 +481,17 @@ fun LargeTileLabels(
+     Column(verticalArrangement = Arrangement.Center, modifier = modifier.fillMaxHeight()) {
+         TileLabel(
+             text = label,
+-            style = MaterialTheme.typography.titleSmallEmphasized,
++            style =
++                if (LocalColorOSQsStyle.current) {
++                    MaterialTheme.typography.titleSmallEmphasized.copy(
++                        fontWeight = FontWeight.Medium
++                    )
++                } else {
++                    MaterialTheme.typography.titleSmallEmphasized
++                },
+             color = { animatedLabelColor },
+             isVisible = isVisible,
++            maxLines = labelMaxLines,
+         )
+         if (!TextUtils.isEmpty(secondaryLabel)) {
+             TileLabel(
+@@ -243,10 +518,11 @@ fun SmallTileContent(
+     modifier: Modifier = Modifier,
+     size: @Composable () -> Dp = { CommonTileDefaults.SmallTileIconSize },
+     animateToEnd: Boolean = false,
++    eased: Boolean = false,
+ ) {
+     val context = LocalContext.current
+     val icon = iconProvider(context)
+-    val animatedColor by animateColorAsState(color, label = "QSTileIconColor")
++    val animatedColor by animateToggleColor(color, eased, "QSTileIconColor")
+     val sizeValue = size()
+     val iconModifier =
+         modifier
+@@ -317,28 +593,31 @@ private fun TileLabel(
+     style: TextStyle,
+     modifier: Modifier = Modifier,
+     isVisible: () -> Boolean = { true },
++    maxLines: Int = 1,
+ ) {
+     var textSize by remember { mutableIntStateOf(0) }
+ 
++    val wraps = maxLines > 1
+     val iterations = if (isVisible()) TILE_MARQUEE_ITERATIONS else 0
+ 
+     BasicText(
+         text = text,
+         color = color,
+         style = style,
+-        maxLines = 1,
++        maxLines = maxLines,
++        overflow = if (wraps) TextOverflow.Ellipsis else TextOverflow.Clip,
+         onTextLayout = { textSize = it.size.width },
+         modifier =
+             modifier
+                 .fillMaxWidth()
+                 .graphicsLayer {
+-                    if (textSize > size.width) {
++                    if (!wraps && textSize > size.width) {
+                         compositingStrategy = CompositingStrategy.Offscreen
+                     }
+                 }
+                 .drawWithContent {
+                     drawContent()
+-                    if (textSize > size.width) {
++                    if (!wraps && textSize > size.width) {
+                         // Draw a blur over the end of the text
+                         val edgeWidthPx = TileLabelBlurWidth.toPx()
+                         if (layoutDirection == LayoutDirection.Rtl) {
+@@ -356,10 +635,12 @@ private fun TileLabel(
+                         }
+                     }
+                 }
+-                .basicMarquee(
+-                    iterations = iterations,
+-                    initialDelayMillis = TILE_INITIAL_DELAY_MILLIS,
+-                ),
++                .thenIf(!wraps) {
++                    Modifier.basicMarquee(
++                        iterations = iterations,
++                        initialDelayMillis = TILE_INITIAL_DELAY_MILLIS,
++                    )
++                },
+     )
+ }
+ 
+@@ -375,9 +656,15 @@ fun Modifier.tileTestTag(iconOnly: Boolean): Modifier {
+  */
+ @Composable
+ fun Modifier.largeTilePadding(isDualTarget: Boolean = false): Modifier {
++    val colorOS = LocalColorOSQsStyle.current
+     return padding(
+-        start = CommonTileDefaults.StartPadding,
+-        end = if (isDualTarget) CommonTileDefaults.DualTargetEndPadding else TileEndPadding,
++        start =
++            if (colorOS) CommonTileDefaults.ColorOSPillStartPadding
++            else CommonTileDefaults.StartPadding,
++        end =
++            if (colorOS) CommonTileDefaults.ColorOSPillEndPadding
++            else if (isDualTarget) CommonTileDefaults.DualTargetEndPadding
++            else TileEndPadding,
+     )
+ }
+ 
+@@ -474,21 +761,37 @@ object CommonTileDefaults {
+         @ReadOnlyComposable
+         get() = dimensionResource(id = R.dimen.common_tile_default_start_padding)
+ 
++    /** ColorOS style sizes, measured from ColorOS 17. The default style is unchanged. */
++    val ColorOSTileHeight = 66.dp
++    val ColorOSToggleTargetSize = 44.dp
++    val ClassicLabelHeight = 32.dp
++    val ColorOSLabelLineHeight = 13.sp
++
+     val TileHeight: Dp
+         @Composable
+         @ReadOnlyComposable
+-        get() = dimensionResource(id = R.dimen.common_tile_default_tile_height)
++        get() =
++            if (LocalColorOSQsStyle.current) LocalColorOSTileSize.current
++            else dimensionResource(id = R.dimen.common_tile_default_tile_height)
+ 
+     val ToggleTargetSize: Dp
+         @Composable
+         @ReadOnlyComposable
+-        get() = dimensionResource(id = R.dimen.common_tile_default_toggle_target_size)
++        get() =
++            if (LocalColorOSQsStyle.current) {
++                LocalColorOSTileSize.current * (ColorOSToggleTargetSize / ColorOSTileHeight)
++            } else {
++                dimensionResource(id = R.dimen.common_tile_default_toggle_target_size)
++            }
+ 
+     val SideIconWidth = 32.dp
+     val SideIconHeight = 20.dp
+     val ChevronSize = 14.dp
+     val TileEndPadding = 12.dp
+     val TileArrangementPadding = 6.dp
++    val ColorOSPillStartPadding = 10.5.dp
++    val ColorOSPillArrangementPadding = 8.dp
++    val ColorOSPillEndPadding = 14.dp
+     val TileLabelBlurWidth = 32.dp
+     const val TILE_MARQUEE_ITERATIONS = 1
+     const val TILE_INITIAL_DELAY_MILLIS = 2000
+@@ -548,3 +851,33 @@ private fun NonClippedImage(
+         layout(constraints.minWidth, constraints.minHeight) {}
+     }
+ }
++
++private const val ColorOSToggleMillis = 200
++private const val ColorOSPopFrom = 0.8f
++private const val ColorOSPopDamping = 0.55f
++private const val ColorOSPopStiffness = 500f
++private val ColorOSToggleEase = CubicBezierEasing(0.33f, 0f, 0.67f, 1f)
++
++@Composable
++private fun animateToggleColor(target: Color, eased: Boolean, label: String): State<Color> =
++    if (eased) {
++        animateColorAsState(
++            target,
++            animationSpec = tween(ColorOSToggleMillis, easing = ColorOSToggleEase),
++            label = label,
++        )
++    } else {
++        animateColorAsState(target, label = label)
++    }
++
++@Composable
++private fun animateToggleFloat(target: Float, eased: Boolean, label: String): State<Float> =
++    if (eased) {
++        animateFloatAsState(
++            target,
++            animationSpec = tween(ColorOSToggleMillis, easing = ColorOSToggleEase),
++            label = label,
++        )
++    } else {
++        animateFloatAsState(target, label = label)
++    }
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/InfiniteGridLayout.kt b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/InfiniteGridLayout.kt
+index c152be66d..ffd086cb7 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/InfiniteGridLayout.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/InfiniteGridLayout.kt
+@@ -19,6 +19,7 @@ package com.android.systemui.qs.panels.ui.compose.infinitegrid
+ import androidx.compose.foundation.rememberScrollState
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.compositionLocalOf
+ import androidx.compose.runtime.derivedStateOf
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.remember
+@@ -29,6 +30,8 @@ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.platform.LocalResources
+ import androidx.compose.ui.res.dimensionResource
++import androidx.compose.ui.unit.Dp
++import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.util.fastMap
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import com.android.compose.animation.scene.ContentScope
+@@ -37,6 +40,7 @@ import com.android.systemui.grid.ui.compose.VerticalSpannedGrid
+ import com.android.systemui.haptics.msdl.qs.TileHapticsViewModel
+ import com.android.systemui.lifecycle.rememberViewModel
+ import com.android.systemui.qs.panels.shared.model.SizedTileImpl
++import com.android.systemui.qs.panels.ui.compose.BounceableInfo
+ import com.android.systemui.qs.panels.ui.compose.EditTileListState
+ import com.android.systemui.qs.panels.ui.compose.PaginatableGridLayout
+ import com.android.systemui.qs.panels.ui.compose.TileListener
+@@ -55,6 +59,20 @@ import com.android.systemui.shade.shared.flag.DualShadeFlag
+ import javax.inject.Inject
+ import kotlinx.coroutines.launch
+ 
++/** Gap between tiles and rows in the ColorOS Quick Settings style. */
++val ColorOSGap = 17.dp
++val ColorOSIconRowGap = 4.dp
++
++fun colorOSIconRowGap(labelsHidden: Boolean): Dp =
++    if (labelsHidden) ColorOSGap else ColorOSIconRowGap
++
++const val ColorOSGridRows = 3
++const val ColorOSGridColumns = 4
++const val ColorOSMinGridRows = 2
++internal val LocalColorOSGridRows = compositionLocalOf { ColorOSGridRows }
++val ColorOSGridFooterHeight = 48.dp
++val ColorOSGridHeadroom = 4.dp
++
+ @SysUISingleton
+ class InfiniteGridLayout
+ @Inject
+@@ -84,26 +102,34 @@ constructor(
+                 textFeedbackContentViewModelFactory.create(context)
+             }
+ 
+-        val columns = viewModel.columnsWithMediaViewModel.columns
++        val colorOSStyle = LocalColorOSQsStyle.current
++        val columns =
++            if (colorOSStyle) ColorOSGridColumns else viewModel.columnsWithMediaViewModel.columns
+         val largeTilesSpan = viewModel.columnsWithMediaViewModel.largeSpan
+         val largeTiles by viewModel.iconTilesViewModel.largeTilesState
+         // Tiles or largeTiles may be updated while this is composed, so listen to any changes
+         val sizedTiles =
+-            remember(tiles, largeTiles, largeTilesSpan) {
++            remember(tiles, largeTiles, largeTilesSpan, colorOSStyle) {
+                 tiles.map {
+-                    SizedTileImpl(it, if (largeTiles.contains(it.spec)) largeTilesSpan else 1)
++                    val wide = !colorOSStyle && largeTiles.contains(it.spec)
++                    SizedTileImpl(it, if (wide) largeTilesSpan else 1)
+                 }
+             }
+         val squishiness by viewModel.squishinessViewModel.squishiness.collectAsStateWithLifecycle()
+         val scope = rememberCoroutineScope()
++        val labelsHidden = rememberQSTileLabelHide()
+ 
+         val bounceables =
+             remember(sizedTiles) { List(sizedTiles.size) { BounceableTileViewModel() } }
+         val spans by remember(sizedTiles) { derivedStateOf { sizedTiles.fastMap { it.width } } }
+         VerticalSpannedGrid(
+             columns = columns,
+-            columnSpacing = dimensionResource(R.dimen.qs_tile_margin_horizontal),
+-            rowSpacing = dimensionResource(R.dimen.qs_tile_margin_vertical),
++            columnSpacing =
++                if (colorOSStyle) ColorOSGap
++                else dimensionResource(R.dimen.qs_tile_margin_horizontal),
++            rowSpacing =
++                if (colorOSStyle) colorOSIconRowGap(labelsHidden)
++                else dimensionResource(R.dimen.qs_tile_margin_vertical),
+             spans = spans,
+             keys = { sizedTiles[it].tile.spec },
+             modifier = modifier,
+@@ -113,7 +139,7 @@ constructor(
+             Element(it.tile.spec.toElementKey(), Modifier) {
+                 Tile(
+                     tile = it.tile,
+-                    iconOnly = iconTilesViewModel.isIconTile(it.tile.spec),
++                    iconOnly = colorOSStyle || iconTilesViewModel.isIconTile(it.tile.spec),
+                     squishiness = { squishiness },
+                     tileHapticsViewModelFactory = tileHapticsViewModelFactory,
+                     coroutineScope = scope,
+@@ -125,6 +151,7 @@ constructor(
+                             columns = columns,
+                             isFirstInRow = isFirstInColumn,
+                             isLastInRow = isLastInColumn,
++                            bouncesContainer = { _ -> colorOSStyle },
+                         ),
+                     detailsViewModel = detailsViewModel,
+                     isVisible = listening,
+@@ -137,6 +164,41 @@ constructor(
+         TileListener(tiles, listening)
+     }
+ 
++    @Composable
++    fun ContentScope.ColorOSWideTile(
++        tile: TileViewModel,
++        listening: () -> Boolean,
++        modifier: Modifier = Modifier,
++    ) {
++        val context = LocalContext.current
++        val textFeedbackViewModel =
++            rememberViewModel(traceName = "InfiniteGridLayout.ColorOSWideTile", key = context) {
++                textFeedbackContentViewModelFactory.create(context)
++            }
++        val scope = rememberCoroutineScope()
++        val bounceable = remember(tile) { BounceableTileViewModel() }
++        Element(tile.spec.toElementKey(), modifier) {
++            Tile(
++                tile = tile,
++                iconOnly = false,
++                squishiness = { 1f },
++                tileHapticsViewModelFactory = tileHapticsViewModelFactory,
++                coroutineScope = scope,
++                bounceableInfo =
++                    BounceableInfo(
++                        bounceable = bounceable,
++                        previousTile = null,
++                        nextTile = null,
++                        bounceEnd = false,
++                    ),
++                detailsViewModel = detailsViewModel,
++                isVisible = listening,
++                requestToggleTextFeedback = textFeedbackViewModel::requestShowFeedback,
++                enableRevealEffect = false,
++            )
++        }
++    }
++
+     @Composable
+     override fun EditTileGrid(
+         tiles: List<EditTileViewModel>,
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/Tile.kt b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/Tile.kt
+index c067f7416..ad0cdcda5 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/Tile.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/compose/infinitegrid/Tile.kt
+@@ -20,22 +20,30 @@ package com.android.systemui.qs.panels.ui.compose.infinitegrid
+ 
+ import android.content.Context
+ import android.content.res.Resources
++import android.database.ContentObserver
+ import android.os.Trace
++import android.os.UserHandle
++import android.provider.Settings
+ import android.service.quicksettings.Tile.STATE_ACTIVE
+ import android.service.quicksettings.Tile.STATE_INACTIVE
++import android.service.quicksettings.Tile.STATE_UNAVAILABLE
+ import androidx.annotation.VisibleForTesting
+ import androidx.compose.animation.animateColorAsState
+ import androidx.compose.animation.core.animateDpAsState
+ import androidx.compose.foundation.ExperimentalFoundationApi
++import androidx.compose.foundation.LocalIndication
+ import androidx.compose.foundation.background
++import androidx.compose.foundation.border
+ import androidx.compose.foundation.clickable
+ import androidx.compose.foundation.combinedClickable
+ import androidx.compose.foundation.gestures.Orientation
++import androidx.compose.foundation.indication
+ import androidx.compose.foundation.interaction.MutableInteractionSource
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Arrangement.spacedBy
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.BoxScope
++import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.foundation.layout.fillMaxWidth
+ import androidx.compose.foundation.layout.height
+ import androidx.compose.foundation.layout.size
+@@ -43,22 +51,30 @@ import androidx.compose.foundation.shape.CornerSize
+ import androidx.compose.foundation.shape.RoundedCornerShape
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.CompositionLocalProvider
++import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.ReadOnlyComposable
+ import androidx.compose.runtime.State
++import androidx.compose.runtime.compositionLocalOf
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.produceState
+ import androidx.compose.runtime.remember
+ import androidx.compose.runtime.rememberUpdatedState
++import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.alpha
+ import androidx.compose.ui.draw.clip
+ import androidx.compose.ui.geometry.Size
+ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.graphics.Shape
++import androidx.compose.ui.graphics.luminance
+ import androidx.compose.ui.platform.LocalConfiguration
++import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.platform.LocalDensity
+ import androidx.compose.ui.platform.LocalResources
++import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.semantics.Role
+ import androidx.compose.ui.semantics.contentDescription
+ import androidx.compose.ui.semantics.role
+@@ -67,6 +83,7 @@ import androidx.compose.ui.semantics.stateDescription
+ import androidx.compose.ui.semantics.toggleableState
+ import androidx.compose.ui.unit.Density
+ import androidx.compose.ui.unit.Dp
++import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.util.trace
+ import com.android.app.tracing.coroutines.launchTraced as launch
+ import com.android.compose.animation.Expandable
+@@ -83,6 +100,9 @@ import com.android.systemui.animation.Expandable
+ import com.android.systemui.animation.TransitionAnimator.Companion.dynamicTargetResolutionEnabled
+ import com.android.systemui.common.shared.model.Icon
+ import com.android.systemui.compose.modifiers.sysuiResTag
++import com.android.systemui.cos.CosSpotLightMedium
++import com.android.systemui.cos.cosPress
++import com.android.systemui.cos.cosSpotLight
+ import com.android.systemui.haptics.msdl.qs.TileHapticsViewModel
+ import com.android.systemui.lifecycle.rememberViewModel
+ import com.android.systemui.qs.flags.QsDetailedView
+@@ -114,6 +134,28 @@ import platform.test.motion.compose.values.motionTestValues
+ private val TileViewModel.traceName
+     get() = spec.toString().takeLast(Trace.MAX_SECTION_NAME_LEN)
+ 
++/** ColorOS-style Quick Settings (glass tiles, round icon tiles with labels below). */
++internal val LocalColorOSQsStyle = compositionLocalOf { false }
++
++private val ColorOSBlue = Color(0xFF0068FF)
++private val ColorOSGreen = Color(0xFF16A34A)
++private val ColorOSRed = Color(0xFFF2453D)
++private val ColorOSInk = Color(0xFF1C1C1E)
++private val COLOROS_DATA_TILES = setOf("cell", "mobile_data", "mobiledata")
++private val COLOROS_WIFI_TILES = setOf("wifi")
++private const val ColorOSUnavailableAlpha = 0.6f
++private const val ColorOSUnavailableContentAlpha = 0.55f
++private val COLOROS_INK_TILES = setOf("dnd", "dark", "night")
++private val COLOROS_DROPDOWN_TILES =
++    COLOROS_DATA_TILES + setOf("dnd", "screenrecord", "hotspot", "screenshot")
++
++private fun colorOSRoundTileLabel(spec: String, uiState: TileUiState): String =
++    if (spec in COLOROS_DATA_TILES && uiState.secondaryLabel.isNotBlank()) {
++        uiState.secondaryLabel
++    } else {
++        uiState.label
++    }
++
+ /**
+  * This composable function is responsible for rendering a tile based on the provided
+  * [TileViewModel]. It handles different states of the tile (e.g., available, unavailable),
+@@ -169,7 +211,15 @@ fun ContentScope.Tile(
+                 tile.state.collect { value = it.toIconProvider() }
+             }
+ 
+-        val colors = TileDefaults.getColorForState(uiState, iconOnly)
++        val colors =
++            if (LocalColorOSQsStyle.current) {
++                TileDefaults.colorOSColorsForState(uiState, iconOnly, tile.spec.spec)
++            } else {
++                TileDefaults.getColorForState(uiState, iconOnly)
++            }
++        val colorOSStyle = LocalColorOSQsStyle.current
++        val labelHide = rememberQSTileLabelHide()
++        val classicStyle = colorOSStyle && iconOnly
+         val hapticsViewModel: TileHapticsViewModel =
+             rememberViewModel(traceName = "TileHapticsViewModel") {
+                 tileHapticsViewModelFactory.create(tile)
+@@ -210,6 +260,33 @@ fun ContentScope.Tile(
+             contentRevealModifier = Modifier
+         }
+ 
++        val glassBlur = LocalColorOSGlassBlur.current
++        val glassPill = colorOSStyle && !classicStyle && glassBlur != null
++        val colorOSDimmed = colorOSStyle && iconOnly && uiState.visualState == STATE_UNAVAILABLE
++        val tileGlassBlur =
++            remember(glassBlur, colorOSDimmed) {
++                if (glassBlur != null && colorOSDimmed) {
++                    ColorOSGlassBlur { glassBlur.alpha() * ColorOSUnavailableAlpha }
++                } else {
++                    glassBlur
++                }
++            }
++        val outerColor: () -> Color =
++            if (classicStyle || glassPill) { { Color.Transparent } } else { { animatedColor } }
++
++        val pressModifier =
++            if (colorOSStyle && !classicStyle) {
++                Modifier.cosPress(interactionSource)
++            } else {
++                Modifier
++            }
++        val spotLightModifier =
++            if (colorOSStyle && !classicStyle) {
++                Modifier.cosSpotLight(tileShape, CosSpotLightMedium)
++            } else {
++                Modifier
++            }
++
+         val expandable =
+             if (dynamicTargetResolutionEnabled()) tile.expandable
+             else remember { Expandable(mutableSetOf()) }
+@@ -220,26 +297,51 @@ fun ContentScope.Tile(
+         ) { modifier ->
+             TileExpandable(
+                 expandable = expandable,
+-                color = { animatedColor },
++                color = outerColor,
+                 shape = tileShape,
+                 squishiness = squishiness,
+                 hapticsViewModel = hapticsViewModel,
++                classicStyle = classicStyle,
+                 modifier =
+                     modifier
++                        .then(pressModifier)
+                         .then(surfaceRevealModifier)
++                        .then(
++                            if (glassPill) {
++                                Modifier.colorOSGlassBlur(tileShape, colorOSGlassTileMaterial())
++                            } else if (colorOSStyle && !classicStyle) {
++                                Modifier.border(
++                                    width = 1.dp,
++                                    brush = colorOSTileRim(),
++                                    shape = tileShape,
++                                )
++                            } else {
++                                Modifier
++                            }
++                        )
++                        .then(spotLightModifier)
+                         .borderOnFocus(
+                             color = MaterialTheme.colorScheme.secondary,
+                             tileShape.topEnd,
+                         )
+                         .sysuiResTag("tile_expandable")
+-                        .fillMaxWidth()
++                        .then(
++                            if (classicStyle) {
++                                val labelExtra =
++                                    if (labelHide) 0.dp else CommonTileDefaults.ClassicLabelHeight
++                                Modifier.fillMaxWidth()
++                                    .capHeightToWidth(CommonTileDefaults.TileHeight, labelExtra)
++                            } else {
++                                Modifier.fillMaxWidth()
++                            }
++                        )
+                         .bounceable(
+                             currentBounceableInfo.bounceable,
+                             currentBounceableInfo.previousTile,
+                             currentBounceableInfo.nextTile,
+                             orientation = Orientation.Horizontal,
+                             bounceEnd = currentBounceableInfo.bounceEnd,
+-                            interactionSource = interactionSource,
++                            interactionSource = interactionSource.takeIf { !colorOSStyle },
+                         ),
+             ) { expandable ->
+                 // Use main click on long press for small, available dual target tiles.
+@@ -266,86 +368,148 @@ fun ContentScope.Tile(
+ 
+                 // Bounce the tile's container if it is toggleable and is not a large
+                 // dual target tile. These don't toggle on main click.
+-                val bounceContainer = uiState.isToggleable && (iconOnly || !isDualTarget)
+-                TileContainer(
+-                    interactionSource = interactionSource.takeIf { bounceContainer },
+-                    onClick = onClick@{
+-                            if (!isClickable) return@onClick
+-
+-                            if (iconOnly && isDualTarget) {
+-                                tile.toggleClick()
+-                            } else {
+-                                val hasDetails =
+-                                    QsDetailedView.isEnabled &&
+-                                        detailsViewModel?.onTileClicked(tile.spec) == true
+-                                if (hasDetails) return@onClick
+-
+-                                // For those tile's who doesn't have a detailed view, process with
+-                                // their `onClick` behavior.
+-                                tile.mainClick(expandable)
+-                            }
++                val bounceContainer = uiState.isToggleable && (iconOnly || !isDualTarget || colorOSStyle)
++                val click: (() -> Unit)? = onClick@{
++                        if (!isClickable) return@onClick
++
++                        if (iconOnly && isDualTarget) {
++                            tile.toggleClick()
++                        } else {
++                            val hasDetails =
++                                QsDetailedView.isEnabled &&
++                                    detailsViewModel?.onTileClicked(tile.spec) == true
++                            if (hasDetails) return@onClick
++
++                            // For those tile's who doesn't have a detailed view, process with
++                            // their `onClick` behavior.
++                            tile.mainClick(expandable)
++                        }
+ 
+-                            // Side effects of the click
+-                            hapticsViewModel.setTileInteractionState(
+-                                TileHapticsViewModel.TileInteractionState.CLICKED
+-                            )
++                        // Side effects of the click
++                        hapticsViewModel.setTileInteractionState(
++                            TileHapticsViewModel.TileInteractionState.CLICKED
++                        )
+ 
+-                            coroutineScope.launch {
+-                                // Bounce the content of the tile if we're not animating the
+-                                // container.
+-                                if (!bounceContainer) {
+-                                    currentBounceableInfo.bounceable.animateContentBounce(iconOnly)
+-                                }
++                        coroutineScope.launch {
++                            // Bounce the content of the tile if we're not animating the
++                            // container.
++                            if (!bounceContainer) {
++                                currentBounceableInfo.bounceable.animateContentBounce(iconOnly)
+                             }
+-                            if (uiState.isToggleable && iconOnly) {
+-                                // And show footer text feedback for icons
+-                                requestToggleTextFeedback(tile.spec)
+-                            }
+-                        },
+-                    onLongClick = longClick,
+-                    accessibilityUiState = uiState.accessibilityUiState,
+-                    iconOnly = iconOnly,
+-                    isDualTarget = isDualTarget,
+-                    modifier = contentRevealModifier,
+-                ) {
+-                    val iconProvider: Context.() -> Icon = { getTileIcon(icon = icon) }
+-                    if (iconOnly) {
+-                        SmallTileContent(
+-                            iconProvider = iconProvider,
+-                            color = colors.icon,
++                        }
++                        if (uiState.isToggleable && iconOnly) {
++                            // And show footer text feedback for icons
++                            requestToggleTextFeedback(tile.spec)
++                        }
++                    }
++                if (classicStyle) {
++                    val interaction = remember { MutableInteractionSource() }
++                    Box(Modifier.fillMaxSize()) {
++                        Box(
+                             modifier =
+-                                Modifier.align(Alignment.Center).bounceScale {
+-                                    currentBounceableInfo.bounceable.iconBounceScale
+-                                },
+-                        )
+-                    } else {
+-                        val iconShape by TileDefaults.animateIconShapeAsState(uiState)
+-                        val secondaryClick: (() -> Unit)? =
+-                            {
+-                                    hapticsViewModel.setTileInteractionState(
+-                                        TileHapticsViewModel.TileInteractionState.CLICKED
++                                Modifier.fillMaxSize()
++                                    .align(Alignment.TopCenter)
++                                    .indication(interaction, LocalIndication.current)
++                                    .tileCombinedClickable(
++                                        onClick = { click?.invoke() ?: Unit },
++                                        onLongClick = longClick,
++                                        accessibilityUiState = uiState.accessibilityUiState,
++                                        interactionSource = interactionSource,
++                                        iconOnly = true,
++                                        isDualTarget = isDualTarget,
+                                     )
+-                                    tile.toggleClick()
+-                                }
+-                                .takeIf { isDualTarget }
+-                        LargeTileContent(
+-                            label = uiState.label,
+-                            secondaryLabel = uiState.secondaryLabel,
+-                            iconProvider = iconProvider,
+-                            sideDrawable = uiState.sideDrawable,
+-                            colors = colors,
+-                            iconShape = iconShape,
+-                            toggleClick = secondaryClick,
+-                            onLongClick = longClick,
+-                            accessibilityUiState = uiState.accessibilityUiState,
+-                            squishiness = squishiness,
+-                            isVisible = isVisible,
+-                            textScale = { currentBounceableInfo.bounceable.textBounceScale },
+-                            modifier =
+-                                Modifier.largeTilePadding(
+-                                    isDualTarget = uiState.handlesSettingsClick
+-                                ),
+-                        )
++                                    .tileTestTag(iconOnly)
++                        ) {
++                            val iconProvider: Context.() -> Icon = { getTileIcon(icon = icon) }
++                            CompositionLocalProvider(LocalColorOSGlassBlur provides tileGlassBlur) {
++                                ClassicTileContent(
++                                    label = colorOSRoundTileLabel(tile.spec.spec, uiState),
++                                    secondaryLabel = uiState.secondaryLabel,
++                                    iconProvider = iconProvider,
++                                    colors = colors,
++                                    labelHide = labelHide,
++                                    rim = colorOSTileRim(),
++                                    glass = glassBlur != null,
++                                    chevron = tile.spec.spec in COLOROS_DROPDOWN_TILES,
++                                    pressSource = interactionSource,
++                                    lottieSpec = tile.spec.spec,
++                                    active = uiState.visualState == STATE_ACTIVE,
++                                    modifier =
++                                        Modifier.align(Alignment.TopCenter)
++                                            .bounceScale {
++                                                currentBounceableInfo.bounceable.iconBounceScale
++                                            }
++                                            .thenIf(colorOSDimmed) {
++                                                Modifier.alpha(ColorOSUnavailableAlpha)
++                                            },
++                                )
++                            }
++                        }
++                    }
++                } else {
++                    TileContainer(
++                        interactionSource =
++                            interactionSource.takeIf { bounceContainer || colorOSStyle },
++                        onClick = click,
++                        onLongClick = longClick,
++                        accessibilityUiState = uiState.accessibilityUiState,
++                        iconOnly = iconOnly,
++                        isDualTarget = isDualTarget,
++                        modifier = contentRevealModifier,
++                    ) {
++                        val iconProvider: Context.() -> Icon = { getTileIcon(icon = icon) }
++                        if (iconOnly) {
++                            SmallTileContent(
++                                iconProvider = iconProvider,
++                                color = colors.icon,
++                                modifier =
++                                    Modifier.align(Alignment.Center).bounceScale {
++                                        currentBounceableInfo.bounceable.iconBounceScale
++                                    },
++                            )
++                        } else {
++                            val iconShape by TileDefaults.animateIconShapeAsState(uiState)
++                            val secondaryClick: (() -> Unit)? =
++                                {
++                                        hapticsViewModel.setTileInteractionState(
++                                            TileHapticsViewModel.TileInteractionState.CLICKED
++                                        )
++                                        tile.toggleClick()
++                                    }
++                                    .takeIf { isDualTarget }
++                            val scanningLabel =
++                                stringResource(R.string.quick_settings_scanning_for_wifi)
++                            val connectedLabel = stringResource(R.string.quick_settings_connected)
++                            val networkAsLabel =
++                                colorOSStyle &&
++                                    tile.spec.spec in COLOROS_WIFI_TILES &&
++                                    uiState.visualState == STATE_ACTIVE &&
++                                    !uiState.secondaryLabel.isNullOrBlank() &&
++                                    uiState.secondaryLabel != scanningLabel
++                            LargeTileContent(
++                                label =
++                                    if (networkAsLabel) uiState.secondaryLabel else uiState.label,
++                                secondaryLabel =
++                                    if (networkAsLabel) connectedLabel else uiState.secondaryLabel,
++                                labelMaxLines = if (networkAsLabel) 2 else 1,
++                                iconProvider = iconProvider,
++                                sideDrawable = uiState.sideDrawable,
++                                colors = colors,
++                                iconShape = iconShape,
++                                toggleClick = secondaryClick,
++                                onLongClick = longClick,
++                                lottieSpec = tile.spec.spec.takeIf { colorOSStyle },
++                                active = uiState.visualState == STATE_ACTIVE,
++                                accessibilityUiState = uiState.accessibilityUiState,
++                                squishiness = squishiness,
++                                isVisible = isVisible,
++                                textScale = { currentBounceableInfo.bounceable.textBounceScale },
++                                modifier =
++                                    Modifier.largeTilePadding(
++                                        isDualTarget = uiState.handlesSettingsClick
++                                    ),
++                            )
++                        }
+                     }
+                 }
+             }
+@@ -360,6 +524,7 @@ private fun TileExpandable(
+     shape: Shape,
+     squishiness: () -> Float,
+     hapticsViewModel: TileHapticsViewModel?,
++    classicStyle: Boolean = false,
+     modifier: Modifier = Modifier,
+     content: @Composable (Expandable) -> Unit,
+ ) {
+@@ -368,7 +533,7 @@ private fun TileExpandable(
+         controller = rememberExpandableController(color = color, shape = shape),
+         modifier =
+             modifier
+-                .clip(shape)
++                .thenIf(!classicStyle) { Modifier.clip(shape) }
+                 .motionTestValues { squishiness() exportAs TileMotionTestKeys.Squishness }
+                 .verticalSquish(squishiness),
+         useModifierBasedImplementation = true,
+@@ -515,6 +680,9 @@ data class TileColors(
+     val label: Color,
+     val secondaryLabel: Color,
+     val icon: Color,
++    val outline: Color = icon,
++    val classicLabel: Color = label,
++    val classicSecondaryLabel: Color = secondaryLabel,
+ )
+ 
+ @VisibleForTesting
+@@ -583,6 +751,67 @@ internal object TileDefaults {
+         )
+     }
+ 
++    @Composable
++    @ReadOnlyComposable
++    fun colorOSColorsForState(uiState: TileUiState, iconOnly: Boolean, spec: String): TileColors {
++        val onSurface = MaterialTheme.colorScheme.onSurface
++        val darkPanel = MaterialTheme.colorScheme.surface.luminance() < 0.5f
++        val accent =
++            when {
++                spec in COLOROS_DATA_TILES -> ColorOSGreen
++                spec == "rotation" -> ColorOSRed
++                darkPanel && spec in COLOROS_INK_TILES -> ColorOSInk
++                else -> ColorOSBlue
++            }
++        val glass =
++            if (darkPanel) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.55f)
++        val bubbleOff =
++            if (darkPanel) Color.White.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.06f)
++        val bubbleOn = if (darkPanel) ColorOSActiveFill else accent
++        val iconOn = if (darkPanel) accent else Color.White
++        val primary = if (darkPanel) onSurface.copy(alpha = 0.90f) else onSurface
++        val secondary = onSurface.copy(alpha = if (darkPanel) 0.60f else 0.70f)
++        val inactive =
++            TileColors(
++                background = glass,
++                iconBackground = bubbleOff,
++                label = primary,
++                secondaryLabel = secondary,
++                icon = onSurface,
++                outline = onSurface,
++                classicLabel = primary,
++                classicSecondaryLabel = secondary,
++            )
++        return when (uiState.visualState) {
++            STATE_ACTIVE ->
++                TileColors(
++                    background = if (iconOnly) bubbleOn else glass,
++                    iconBackground = bubbleOn,
++                    label = primary,
++                    secondaryLabel = secondary,
++                    icon = iconOn,
++                    outline = iconOn,
++                    classicLabel = primary,
++                    classicSecondaryLabel = secondary,
++                )
++            STATE_INACTIVE -> inactive
++            else ->
++                if (iconOnly) {
++                    inactive
++                } else {
++                    val dimmed = onSurface.copy(alpha = ColorOSUnavailableContentAlpha)
++                    inactive.copy(
++                        label = dimmed,
++                        secondaryLabel = dimmed,
++                        icon = dimmed,
++                        outline = dimmed,
++                        classicLabel = dimmed,
++                        classicSecondaryLabel = dimmed,
++                    )
++                }
++        }
++    }
++
+     @Composable
+     @ReadOnlyComposable
+     fun getColorForState(uiState: TileUiState, iconOnly: Boolean): TileColors {
+@@ -609,6 +838,7 @@ internal object TileDefaults {
+ 
+     @Composable
+     fun iconRadius(uiState: TileUiState): Dp {
++        if (LocalColorOSQsStyle.current) return CommonTileDefaults.ToggleTargetSize / 2
+         return when (uiState.visualState) {
+             STATE_ACTIVE -> ActiveIconCornerRadius
+             STATE_INACTIVE -> InactiveIconCornerRadius
+@@ -618,6 +848,7 @@ internal object TileDefaults {
+ 
+     @Composable
+     fun tileRadius(uiState: TileUiState): Dp {
++        if (LocalColorOSQsStyle.current) return TileHeight / 2
+         return when (uiState.visualState) {
+             STATE_ACTIVE -> ActiveTileCornerRadius
+             STATE_INACTIVE -> InactiveTileCornerRadius
+@@ -664,3 +895,43 @@ private fun resources(): Resources {
+     LocalConfiguration.current
+     return LocalResources.current
+ }
++
++@Composable
++fun rememberQSTileLabelHide(): Boolean {
++    val context = LocalContext.current
++    val contentResolver = context.contentResolver
++
++    fun readLabelHideEnabled(): Boolean {
++        return try {
++            Settings.System.getIntForUser(
++                contentResolver,
++                "qs_tile_label_hide",
++                0,
++                UserHandle.USER_CURRENT,
++            ) != 0
++        } catch (_: Throwable) {
++            false
++        }
++    }
++
++    var labelHideEnabled by remember { mutableStateOf(readLabelHideEnabled()) }
++
++    DisposableEffect(contentResolver) {
++        val observer = object : ContentObserver(null) {
++            override fun onChange(selfChange: Boolean) {
++                context.mainExecutor.execute { labelHideEnabled = readLabelHideEnabled() }
++            }
++        }
++
++        contentResolver.registerContentObserver(
++            Settings.System.getUriFor("qs_tile_label_hide"),
++            false,
++            observer,
++            UserHandle.USER_ALL,
++        )
++
++        onDispose { contentResolver.unregisterContentObserver(observer) }
++    }
++
++    return labelHideEnabled
++}
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/viewmodel/AxQsViewModel.kt b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/viewmodel/AxQsViewModel.kt
+index 4f3572359..6ae5188e2 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/panels/ui/viewmodel/AxQsViewModel.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/panels/ui/viewmodel/AxQsViewModel.kt
+@@ -239,6 +239,20 @@ constructor(
+             source = repository.customStyle,
+         )
+ 
++    val colorOSStyle by
++        hydrator.hydratedStateOf(
++            traceName = "colorOSStyle",
++            initialValue = repository.colorOSStyle.value,
++            source = repository.colorOSStyle,
++        )
++
++    val colorOSMediaArtFill by
++        hydrator.hydratedStateOf(
++            traceName = "colorOSMediaArtFill",
++            initialValue = repository.colorOSMediaArtFill.value,
++            source = repository.colorOSMediaArtFill,
++        )
++
+     val headerTopMargin by
+         hydrator.hydratedStateOf(
+             traceName = "headerTopMargin",
+diff --git a/packages/SystemUI/src/com/android/systemui/scrim/ScrimView.java b/packages/SystemUI/src/com/android/systemui/scrim/ScrimView.java
+index 5af999ad7..f99c727ec 100644
+--- a/packages/SystemUI/src/com/android/systemui/scrim/ScrimView.java
++++ b/packages/SystemUI/src/com/android/systemui/scrim/ScrimView.java
+@@ -23,6 +23,7 @@ import android.content.Context;
+ import android.content.res.Resources;
+ import android.graphics.Canvas;
+ import android.graphics.Color;
++import android.graphics.Paint;
+ import android.graphics.PorterDuff;
+ import android.graphics.PorterDuff.Mode;
+ import android.graphics.PorterDuffColorFilter;
+@@ -36,13 +37,16 @@ import android.util.AttributeSet;
+ import android.util.Log;
+ import android.view.MotionEvent;
+ import android.view.View;
++import android.view.ViewRootImpl;
+ 
+ import androidx.annotation.Nullable;
+ import androidx.core.graphics.ColorUtils;
+ 
++import com.android.app.animation.Interpolators;
+ import com.android.internal.annotations.GuardedBy;
+ import com.android.internal.annotations.VisibleForTesting;
+ import com.android.internal.colorextraction.ColorExtractor;
++import com.android.internal.graphics.drawable.BackgroundBlurDrawable;
+ import com.android.systemui.shade.TouchLogger;
+ import com.android.systemui.util.LargeScreenUtils;
+ 
+@@ -75,6 +79,16 @@ public class ScrimView extends View {
+     @Nullable
+     private Rect mDrawableBounds;
+ 
++    private int mGlassMaterial;
++    private int mGlassVeil;
++    @Nullable
++    private BackgroundBlurDrawable mGlass;
++    private final Paint mGlassVeilPaint = new Paint();
++
++    private static final float GLASS_BLUR_RADIUS_DP = 22.5f;
++    private static final float GLASS_LEAD = 0.35f;
++    private static final float GLASS_MIN_ALPHA = 0.01f;
++
+     public ScrimView(Context context) {
+         this(context, null);
+     }
+@@ -112,6 +126,7 @@ public class ScrimView extends View {
+ 
+     @Override
+     protected void onDraw(Canvas canvas) {
++        drawGlass(canvas);
+         if (mDrawable.getAlpha() > 0) {
+             Resources res = getResources();
+             // Scrim behind notification shade has sharp (not rounded) corners on large screens
+@@ -124,6 +139,70 @@ public class ScrimView extends View {
+         }
+     }
+ 
++    /**
++     * Draws a blur region of {@code material}, one of the {@code MATERIAL_*} values of
++     * {@link BackgroundBlurDrawable}, over the whole view under the scrim, with {@code veil} over
++     * it, or removes it with 0.
++     */
++    public void setGlass(int material, int veil) {
++        executeOnExecutor(() -> {
++            if (mGlassMaterial == material && mGlassVeil == veil) return;
++            mGlassMaterial = material;
++            mGlassVeil = veil;
++            if (material == 0) hideGlass();
++            invalidate();
++        });
++    }
++
++    private float glassAlpha() {
++        if (mGlassMaterial == 0) return 0f;
++        return Interpolators.LINEAR_OUT_SLOW_IN.getInterpolation(
++                Math.min(1f, Math.max(0f, mViewAlpha / GLASS_LEAD)));
++    }
++
++    private void drawGlass(Canvas canvas) {
++        final float alpha = glassAlpha();
++        final ViewRootImpl root = getViewRootImpl();
++        if (alpha < GLASS_MIN_ALPHA || getWidth() <= 0 || getHeight() <= 0 || root == null) {
++            hideGlass();
++            return;
++        }
++        if (mGlass == null) {
++            mGlass = root.createBackgroundBlurDrawable();
++            mGlass.setXfermode(null);
++        }
++        mGlass.setVisible(true, false);
++        mGlass.setMaterial(mGlassMaterial);
++        mGlass.setBlurRadius(Math.round(
++                GLASS_BLUR_RADIUS_DP * getResources().getDisplayMetrics().density));
++        mGlass.setCornerRadius(0f);
++        mGlass.setAlpha(Math.round(alpha * 255));
++        mGlass.setBounds(0, 0, getWidth(), getHeight());
++        mGlass.draw(canvas);
++        if (mGlassVeil != 0) {
++            mGlassVeilPaint.setColor(mGlassVeil);
++            mGlassVeilPaint.setAlpha(Math.round(Color.alpha(mGlassVeil) * alpha));
++            canvas.drawRect(0, 0, getWidth(), getHeight(), mGlassVeilPaint);
++        }
++    }
++
++    private void hideGlass() {
++        if (mGlass != null && mGlass.setVisible(false, false)) postInvalidateOnAnimation();
++    }
++
++    @Override
++    public void onVisibilityAggregated(boolean isVisible) {
++        super.onVisibilityAggregated(isVisible);
++        if (!isVisible) hideGlass();
++    }
++
++    @Override
++    protected void onDetachedFromWindow() {
++        super.onDetachedFromWindow();
++        hideGlass();
++        mGlass = null;
++    }
++
+     @VisibleForTesting
+     void setDrawable(Drawable drawable) {
+         executeOnExecutor(() -> {
+@@ -301,6 +380,10 @@ public class ScrimView extends View {
+                 mViewAlpha = alpha;
+ 
+                 mDrawable.setAlpha((int) (255 * alpha));
++                if (mGlassMaterial != 0) {
++                    if (glassAlpha() < GLASS_MIN_ALPHA) hideGlass();
++                    invalidate();
++                }
+             }
+         });
+     }
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/ShadeHeaderController.kt b/packages/SystemUI/src/com/android/systemui/shade/ShadeHeaderController.kt
+index 10a734613..ccb5192c2 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/ShadeHeaderController.kt
++++ b/packages/SystemUI/src/com/android/systemui/shade/ShadeHeaderController.kt
+@@ -26,15 +26,18 @@ import android.content.Intent
+ import android.content.res.ColorStateList
+ import android.content.res.Configuration
+ import android.graphics.Insets
++import android.graphics.Rect
+ import android.os.Bundle
+ import android.os.Trace
+ import android.os.Trace.TRACE_TAG_APP
+ import android.provider.AlarmClock
+ import android.provider.Settings
+ import android.view.DisplayCutout
++import android.view.Gravity
+ import android.view.View
+ import android.view.ViewGroup
+ import android.view.WindowInsets
++import android.widget.ImageView
+ import android.widget.TextView
+ import androidx.annotation.VisibleForTesting
+ import androidx.compose.foundation.isSystemInDarkTheme
+@@ -43,6 +46,7 @@ import androidx.compose.runtime.getValue
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.platform.ComposeView
+ import androidx.constraintlayout.motion.widget.MotionLayout
++import androidx.constraintlayout.widget.ConstraintSet
+ import androidx.core.view.doOnLayout
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import com.android.app.animation.Interpolators
+@@ -63,6 +67,7 @@ import com.android.systemui.plugins.ActivityStarter
+ import com.android.systemui.qs.ChipVisibilityListener
+ import com.android.systemui.qs.HeaderPrivacyIconsController
+ import com.android.systemui.res.R
++import com.android.systemui.shade.ShadeHeaderController.Companion.COLOROS_HEADER_TRANSITION_ID
+ import com.android.systemui.shade.ShadeHeaderController.Companion.HEADER_TRANSITION_ID
+ import com.android.systemui.shade.ShadeHeaderController.Companion.LARGE_SCREEN_HEADER_CONSTRAINT
+ import com.android.systemui.shade.ShadeHeaderController.Companion.LARGE_SCREEN_HEADER_TRANSITION_ID
+@@ -139,6 +144,7 @@ constructor(
+ 
+         /** IDs for transitions and constraints for the [MotionLayout]. */
+         @VisibleForTesting internal val HEADER_TRANSITION_ID = R.id.header_transition
++        internal val COLOROS_HEADER_TRANSITION_ID = R.id.coloros_header_transition
+ 
+         @VisibleForTesting
+         internal val LARGE_SCREEN_HEADER_TRANSITION_ID = R.id.large_screen_header_transition
+@@ -154,6 +160,8 @@ constructor(
+             "system:" + Settings.System.NETWORK_TRAFFIC_ENABLED
+         internal val QS_HEADER_CLOCK_STYLE =
+             "system:" + "qs_header_clock_style"
++        internal const val AX_QS_STYLE = "ax_qs_style"
++        internal const val QS_STYLE_COLOROS = 2
+ 
+         private fun Int.stateToString() =
+             when (this) {
+@@ -167,6 +175,8 @@ constructor(
+     var shadeCollapseAction: Runnable? = null
+ 
+     private var qsClockStyle = 0
++    private var colorOSStyle =
++        tunerService.getValue(AX_QS_STYLE, 0) == QS_STYLE_COLOROS
+ 
+     private lateinit var iconManager: TintedIconManager
+     private lateinit var carrierIconSlots: List<String>
+@@ -178,6 +188,25 @@ constructor(
+     private val mShadeCarrierGroup: ShadeCarrierGroup = header.requireViewById(R.id.carrier_group)
+     private val systemIconsHoverContainer: View =
+         header.requireViewById(R.id.hover_system_icons_container)
++    private val colorOSNotificationSettings: ImageView =
++        header.requireViewById(R.id.coloros_notification_settings)
++    private val clockPivotListener =
++        View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
++            val newPivot = if (v.isLayoutRtl) v.width.toFloat() else 0f
++            v.pivotX = newPivot
++            v.pivotY = v.height.toFloat() / 2
++        }
++    private val statusBoundsListener =
++        View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
++            if (colorOSStyle) publishStatusBounds()
++        }
++    private var headerImageLight = false
++    private val headerImageTintListener = Runnable {
++        val light = QsHeaderImageTint.isLight(QsHeaderImageTint.Region.STATUS)
++        if (light == headerImageLight) return@Runnable
++        headerImageLight = light
++        updateColors()
++    }
+ 
+     private var roundedCorners = 0
+     private var cutout: DisplayCutout? = null
+@@ -358,7 +387,7 @@ constructor(
+         }
+ 
+     fun updateShadeHeaderColors() {
+-        if (qsClockStyle == 0) {
++        if (qsClockStyle == 0 || colorOSStyle) {
+             clock.setTextAppearance(R.style.TextAppearance_QS_Status)
+             date.setTextAppearance(R.style.TextAppearance_QS_Status)
+         }
+@@ -370,13 +399,17 @@ constructor(
+         }
+ 
+     fun updateQsHeaderClockDateVisibility() {
+-        val color = if (qsClockStyle != 0) android.graphics.Color.TRANSPARENT else getFgColor()
++        val color =
++            if (qsClockStyle != 0 && !colorOSStyle) android.graphics.Color.TRANSPARENT
++            else getFgColor()
+         val colorStateList = ColorStateList.valueOf(color)
+         clock.setTextColor(colorStateList)
+-        date.setTextColor(colorStateList) 
++        date.setTextColor(colorStateList)
+     }
+ 
+     override fun onInit() {
++        header.clipChildren = false
++        header.clipToPadding = false
+         variableDateViewControllerFactory.create(date as VariableDateView).init()
+ 
+         val fgColor = getFgColor()
+@@ -410,15 +443,42 @@ constructor(
+         privacyIconsController.onParentVisible()
+     }
+ 
++    private fun publishStatusBounds() {
++        val loc = IntArray(2)
++        val bounds = Rect()
++        var first = true
++        for (v in listOf(systemIconsHoverContainer, mShadeCarrierGroup)) {
++            if (v.visibility == View.GONE || v.width == 0 || v.height == 0) continue
++            v.getLocationInWindow(loc)
++            if (first) {
++                bounds.set(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
++                first = false
++            } else {
++                bounds.union(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
++            }
++        }
++        QsHeaderImageTint.setBounds(
++            QsHeaderImageTint.Region.STATUS,
++            bounds.left,
++            bounds.top,
++            bounds.right,
++            bounds.bottom,
++        )
++    }
++
+     private fun getBgColor() =
+-        if (notificationShadeBlur()) {
++        if (headerImageLight) {
++            android.graphics.Color.WHITE
++        } else if (notificationShadeBlur()) {
+             header.context.getColor(R.color.shade_header_text_color_bg)
+         } else {
+             android.graphics.Color.BLACK
+         }
+ 
+     private fun getFgColor() =
+-        if (notificationShadeBlur()) {
++        if (headerImageLight) {
++            android.graphics.Color.BLACK
++        } else if (notificationShadeBlur()) {
+             header.context.getColor(R.color.shade_header_text_color)
+         } else {
+             android.graphics.Color.WHITE
+@@ -430,7 +490,10 @@ constructor(
+                 PlatformTheme {
+                     id = R.id.battery_meter_composable_view
+                     val showBatteryEstimate by showBatteryEstimate.collectAsStateWithLifecycle()
+-                    val dark = isSystemInDarkTheme()
++                    val imageLight by
++                        QsHeaderImageTint.lightFlow(QsHeaderImageTint.Region.STATUS)
++                            .collectAsStateWithLifecycle()
++                    val dark = isSystemInDarkTheme() && !imageLight
+                     val viewModel =
+                         rememberViewModel(traceName = "UnifiedBattery") {
+                             unifiedBatteryViewModelFactory.create()
+@@ -455,17 +518,18 @@ constructor(
+ 
+         header.setOnApplyWindowInsetsListener(insetListener)
+ 
+-        clock.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+-            val newPivot = if (v.isLayoutRtl) v.width.toFloat() else 0f
+-            v.pivotX = newPivot
+-            v.pivotY = v.height.toFloat() / 2
+-        }
++        clock.addOnLayoutChangeListener(clockPivotListener)
+         clock.setOnClickListener { launchClockActivity() }
++        date.setOnClickListener { launchCalendarActivity() }
++        colorOSNotificationSettings.setOnClickListener { launchNotificationSettings() }
+ 
+         dumpManager.registerDumpable(this)
+         configurationController.addCallback(configurationControllerListener)
+         demoModeController.addCallback(demoModeReceiver)
+         statusBarIconController.addIconGroup(iconManager)
++        systemIconsHoverContainer.addOnLayoutChangeListener(statusBoundsListener)
++        mShadeCarrierGroup.addOnLayoutChangeListener(statusBoundsListener)
++        QsHeaderImageTint.addStatusListener(headerImageTintListener)
+         nextAlarmController.addCallback(nextAlarmCallback)
+         systemIconsHoverContainer.setOnHoverListener(
+             statusOverlayHoverListenerFactory.createListener(systemIconsHoverContainer)
+@@ -473,19 +537,23 @@ constructor(
+ 
+         iconContainer.setIsUsingQs(true)
+ 
+-        tunerService.addTunable(this, NETWORK_TRAFFIC_ENABLED)
+-
+         updateQsHeaderClockDateVisibility()
+-        tunerService.addTunable(this, QS_HEADER_CLOCK_STYLE)
++        tunerService.addTunable(this, NETWORK_TRAFFIC_ENABLED, QS_HEADER_CLOCK_STYLE, AX_QS_STYLE)
+     }
+ 
+     override fun onViewDetached() {
+         clock.setOnClickListener(null)
++        date.setOnClickListener(null)
++        colorOSNotificationSettings.setOnClickListener(null)
++        clock.removeOnLayoutChangeListener(clockPivotListener)
+         privacyIconsController.chipVisibilityListener = null
+         dumpManager.unregisterDumpable(this::class.java.simpleName)
+         configurationController.removeCallback(configurationControllerListener)
+         demoModeController.removeCallback(demoModeReceiver)
+         statusBarIconController.removeIconGroup(iconManager)
++        systemIconsHoverContainer.removeOnLayoutChangeListener(statusBoundsListener)
++        mShadeCarrierGroup.removeOnLayoutChangeListener(statusBoundsListener)
++        QsHeaderImageTint.removeStatusListener(headerImageTintListener)
+         nextAlarmController.removeCallback(nextAlarmCallback)
+         systemIconsHoverContainer.setOnHoverListener(null)
+         iconContainer.setIsUsingQs(false)
+@@ -504,6 +572,19 @@ constructor(
+                 updateQsHeaderClockDateVisibility()
+             }
+ 
++            AX_QS_STYLE -> {
++                val enabled = TunerService.parseInteger(value, 0) == QS_STYLE_COLOROS
++                if (enabled != colorOSStyle) {
++                    colorOSStyle = enabled
++                    loadConstraints()
++                    updateResources()
++                    updateTransition()
++                    updateCarrierGroupPadding()
++                    updateIgnoredSlots()
++                    updateQsHeaderClockDateVisibility()
++                }
++            }
++
+             else -> return
+         }
+     }
+@@ -531,6 +612,20 @@ constructor(
+         )
+     }
+ 
++    private fun launchNotificationSettings() {
++        activityStarter.postStartActivityDismissingKeyguard(
++            Intent(Settings.ACTION_NOTIFICATION_SETTINGS), 0
++        )
++    }
++
++    private fun launchCalendarActivity() {
++        val intent =
++            Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALENDAR)
++        if (intent.resolveActivity(context.packageManager) != null) {
++            activityStarter.postStartActivityDismissingKeyguard(intent, 0 /* delay */)
++        }
++    }
++
+     @VisibleForTesting
+     internal fun launchClockActivity() {
+         if (nextAlarmIntent != null) {
+@@ -544,10 +639,16 @@ constructor(
+         // Use resources.getXml instead of passing the resource id due to bug b/205018300
+         header
+             .getConstraintSet(QQS_HEADER_CONSTRAINT)
+-            .load(context, resources.getXml(R.xml.qqs_header))
++            .load(
++                context,
++                resources.getXml(if (colorOSStyle) R.xml.qqs_header_coloros else R.xml.qqs_header),
++            )
+         header
+             .getConstraintSet(QS_HEADER_CONSTRAINT)
+-            .load(context, resources.getXml(R.xml.qs_header))
++            .load(
++                context,
++                resources.getXml(if (colorOSStyle) R.xml.qs_header_coloros else R.xml.qs_header),
++            )
+         header
+             .getConstraintSet(LARGE_SCREEN_HEADER_CONSTRAINT)
+             .load(context, resources.getXml(R.xml.large_screen_shade_header))
+@@ -556,6 +657,12 @@ constructor(
+     private fun updateColors() {
+         clock.setTextAppearance(R.style.TextAppearance_QS_Status)
+         date.setTextAppearance(R.style.TextAppearance_QS_Status)
++        if (headerImageLight) {
++            clock.setTextColor(getFgColor())
++            date.setTextColor(getFgColor())
++        } else {
++            updateQsHeaderClockDateVisibility()
++        }
+         mShadeCarrierGroup.updateTextAppearanceAndTint(
+             R.style.TextAppearance_QS_Status,
+             getFgColor(),
+@@ -567,8 +674,18 @@ constructor(
+     private fun updateCarrierGroupPadding() {
+         clock.doOnLayout {
+             val maxClockWidth =
+-                (clock.width * resources.getFloat(R.dimen.qqs_expand_clock_scale)).toInt()
++                if (colorOSStyle) {
++                    0
++                } else {
++                    (clock.width * resources.getFloat(R.dimen.qqs_expand_clock_scale)).toInt()
++                }
+             mShadeCarrierGroup.setPaddingRelative(maxClockWidth, 0, 0, 0)
++            mShadeCarrierGroup.gravity =
++                if (colorOSStyle) {
++                    Gravity.START or Gravity.CENTER_VERTICAL
++                } else {
++                    Gravity.END or Gravity.CENTER_VERTICAL
++                }
+         }
+     }
+ 
+@@ -591,26 +708,45 @@ constructor(
+                 header.paddingEnd,
+             )
+ 
+-        if (cutout != null) {
+-            val topCutout = cutout.boundingRectTop
+-            if (topCutout.isEmpty || hasCornerCutout) {
+-                changes += combinedShadeHeadersConstraintManager.emptyCutoutConstraints()
+-            } else {
+-                changes +=
++        val centerCutoutOffset =
++            cutout
++                ?.boundingRectTop
++                ?.takeUnless { it.isEmpty || hasCornerCutout }
++                ?.let { (view.width - view.paddingLeft - view.paddingRight - it.width()) / 2 }
++        changes +=
++            when {
++                colorOSStyle -> colorOSCutoutConstraints(view.isLayoutRtl, centerCutoutOffset)
++                centerCutoutOffset == null ->
++                    combinedShadeHeadersConstraintManager.emptyCutoutConstraints()
++                else ->
+                     combinedShadeHeadersConstraintManager.centerCutoutConstraints(
+                         view.isLayoutRtl,
+-                        (view.width - view.paddingLeft - view.paddingRight - topCutout.width()) / 2,
++                        centerCutoutOffset,
+                     )
+             }
+-        } else {
+-            changes += combinedShadeHeadersConstraintManager.emptyCutoutConstraints()
+-        }
+ 
+         view.setPadding(view.paddingLeft, sbInsets.top, view.paddingRight, view.paddingBottom)
+         view.updateAllConstraints(changes)
+         updateBatteryMode()
+     }
+ 
++    private fun colorOSCutoutConstraints(rtl: Boolean, offsetFromEdge: Int?): ConstraintsChanges {
++        if (offsetFromEdge == null) return ConstraintsChanges()
++        val centerStart = if (!rtl) R.id.center_left else R.id.center_right
++        val centerEnd = if (!rtl) R.id.center_right else R.id.center_left
++        val center =
++            combinedShadeHeadersConstraintManager.centerCutoutConstraints(rtl, offsetFromEdge)
++        return ConstraintsChanges(
++            qqsConstraintsChanges = {
++                setGuidelineBegin(centerStart, offsetFromEdge)
++                setGuidelineEnd(centerEnd, offsetFromEdge)
++                connect(R.id.date, ConstraintSet.END, centerStart, ConstraintSet.START)
++                constrainedWidth(R.id.date, true)
++            },
++            qsConstraintsChanges = center.qsConstraintsChanges,
++        )
++    }
++
+     private fun updateBatteryMode() {
+         qsBatteryModeController.getBatteryMode(cutout, qsExpandedFraction)?.let {
+             showBatteryEstimate.value = it == MODE_ESTIMATE
+@@ -684,7 +820,9 @@ constructor(
+             systemIconsHoverContainer.setOnClickListener { shadeCollapseAction?.run() }
+         } else {
+             logInstantEvent("Small screen constraints set")
+-            header.setTransition(HEADER_TRANSITION_ID)
++            header.setTransition(
++                if (colorOSStyle) COLOROS_HEADER_TRANSITION_ID else HEADER_TRANSITION_ID
++            )
+             systemIconsHoverContainer.setOnClickListener(null)
+             systemIconsHoverContainer.isClickable = false
+         }
+@@ -724,7 +862,7 @@ constructor(
+ 
+     private fun updateIgnoredSlots() {
+         // switching from QQS to QS state halfway through the transition
+-        if (singleCarrier || (!largeScreenActive && qsExpandedFraction < 0.5)) {
++        if (singleCarrier || (!largeScreenActive && qsExpandedFraction < 0.5 && !colorOSStyle)) {
+             iconContainer.removeIgnoredSlots(carrierIconSlots)
+         } else {
+             iconContainer.addIgnoredSlots(carrierIconSlots)
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/data/repository/ShadeAnimationRepository.kt b/packages/SystemUI/src/com/android/systemui/shade/data/repository/ShadeAnimationRepository.kt
+index b99a170f3..fca76fc5e 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/data/repository/ShadeAnimationRepository.kt
++++ b/packages/SystemUI/src/com/android/systemui/shade/data/repository/ShadeAnimationRepository.kt
+@@ -24,4 +24,5 @@ import kotlinx.coroutines.flow.MutableStateFlow
+ @SysUISingleton
+ class ShadeAnimationRepository @Inject constructor() {
+     val isLaunchingActivity = MutableStateFlow(false)
++    val launchProgress = MutableStateFlow(0f)
+ }
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/domain/interactor/ShadeAnimationInteractor.kt b/packages/SystemUI/src/com/android/systemui/shade/domain/interactor/ShadeAnimationInteractor.kt
+index c5caf418f..42c4cd69e 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/domain/interactor/ShadeAnimationInteractor.kt
++++ b/packages/SystemUI/src/com/android/systemui/shade/domain/interactor/ShadeAnimationInteractor.kt
+@@ -30,8 +30,16 @@ abstract class ShadeAnimationInteractor(
+     val isLaunchingActivity: StateFlow<Boolean> =
+         shadeAnimationRepository.isLaunchingActivity.asStateFlow()
+ 
++    val launchProgress: StateFlow<Float> =
++        shadeAnimationRepository.launchProgress.asStateFlow()
++
++    fun setLaunchProgress(progress: Float) {
++        shadeAnimationRepository.launchProgress.value = progress
++    }
++
+     fun setIsLaunchingActivity(launching: Boolean, logMessage: String) {
+         shadeAnimationRepository.isLaunchingActivity.value = launching
++        if (!launching) shadeAnimationRepository.launchProgress.value = 0f
+         shadeWindowLogger.logSetLaunchingActivity(launching, logMessage)
+     }
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/ui/ShadeColors.kt b/packages/SystemUI/src/com/android/systemui/shade/ui/ShadeColors.kt
+index a66a5f9b5..d75819e34 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/ui/ShadeColors.kt
++++ b/packages/SystemUI/src/com/android/systemui/shade/ui/ShadeColors.kt
+@@ -25,6 +25,19 @@ import com.android.internal.graphics.ColorUtils
+ import com.android.systemui.res.R
+ 
+ object ShadeColors {
++    private const val QS_STYLE_COLOROS = 2
++
++    private fun isColorOSPanel(context: Context): Boolean =
++        Settings.Secure.getIntForUser(
++            context.contentResolver,
++            "ax_qs_style",
++            0,
++            UserHandle.USER_CURRENT,
++        ) == QS_STYLE_COLOROS
++
++    private fun colorOsGlass(context: Context, blurSupported: Boolean): Boolean =
++        blurSupported && isColorOSPanel(context)
++
+     /**
+      * Calculate notification shade panel color.
+      *
+@@ -35,6 +48,7 @@ object ShadeColors {
+      */
+     @JvmStatic
+     fun shadePanel(context: Context, blurSupported: Boolean, withScrim: Boolean): Int {
++        if (colorOsGlass(context, blurSupported)) return Color.TRANSPARENT
+         return if (blurSupported) {
+             if (withScrim) {
+                 ColorUtils.compositeColors(
+@@ -51,6 +65,7 @@ object ShadeColors {
+ 
+     @JvmStatic
+     fun notificationScrim(context: Context, blurSupported: Boolean): Int {
++        if (colorOsGlass(context, blurSupported)) return Color.TRANSPARENT
+         return if (blurSupported) {
+             notificationScrimStandard(context)
+         } else {
+@@ -60,6 +75,7 @@ object ShadeColors {
+ 
+     @JvmStatic
+     fun shadePanelScrimBehind(context: Context): Int {
++        if (colorOsGlass(context, blurSupported = true)) return Color.TRANSPARENT
+         return context.resources.getColor(
+             com.android.internal.R.color.shade_panel_scrim,
+             context.theme,
+@@ -75,6 +91,9 @@ object ShadeColors {
+         blurSupported: Boolean,
+         composited: Boolean,
+     ): Int {
++        if (composited && colorOsGlass(context, blurSupported)) {
++            return Color.TRANSPARENT
++        }
+         val surfaceEffect0Color =
+             context.resources.getColor(
+                 com.android.internal.R.color.customColorSurfaceEffect0,
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/footer/ui/view/FooterView.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/footer/ui/view/FooterView.java
+index 435898965..30101f7f6 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/footer/ui/view/FooterView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/footer/ui/view/FooterView.java
+@@ -30,18 +30,29 @@ import android.content.Context;
+ import android.content.res.ColorStateList;
+ import android.content.res.Configuration;
+ import android.content.res.Resources;
++import android.database.ContentObserver;
+ import android.graphics.Color;
+ import android.graphics.ColorFilter;
+ import android.graphics.PorterDuffColorFilter;
+ import android.graphics.drawable.Drawable;
++import android.graphics.drawable.GradientDrawable;
++import android.graphics.drawable.LayerDrawable;
++import android.graphics.drawable.RippleDrawable;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.UserHandle;
++import android.provider.Settings;
+ import android.util.AttributeSet;
+ import android.util.IndentingPrintWriter;
++import android.view.Gravity;
+ import android.view.View;
+ import android.widget.TextView;
+ 
+ import androidx.annotation.NonNull;
++import androidx.constraintlayout.widget.ConstraintLayout;
+ 
+ import com.android.internal.graphics.ColorUtils;
++import com.android.settingslib.Utils;
+ import com.android.systemui.common.shared.colors.SurfaceEffectColors;
+ import com.android.systemui.res.R;
+ import com.android.systemui.scene.shared.flag.SceneContainerFlag;
+@@ -74,6 +85,22 @@ public class FooterView extends StackScrollerDecorView {
+ 
+     private OnClickListener mClearAllButtonClickListener;
+ 
++    private boolean mColorOSClearAll;
++    private boolean mSettingsButtonVisible = true;
++    private boolean mHistoryButtonVisible = true;
++    private ConstraintLayout.LayoutParams mClearAllParams;
++
++    private static final int QS_STYLE_COLOROS = 2;
++    private static final int COLOROS_CLEAR_ALL_FILL_ALPHA = 0x24;
++
++    private final ContentObserver mQsStyleObserver =
++            new ContentObserver(new Handler(Looper.getMainLooper())) {
++                @Override
++                public void onChange(boolean selfChange) {
++                    updateColors();
++                }
++            };
++
+     public FooterView(Context context, AttributeSet attrs) {
+         super(context, attrs);
+     }
+@@ -99,12 +126,76 @@ public class FooterView extends StackScrollerDecorView {
+ 
+     /** Set the visibility of the Settings button to {@code visible}. */
+     public void setSettingsButtonVisible(boolean visible) {
+-        mSettingsButton.setVisibility(visible ? View.VISIBLE : View.GONE);
++        mSettingsButtonVisible = visible;
++        updateButtonVisibility();
+     }
+ 
+     /** Set the visibility of the History button to {@code visible}. */
+     public void setHistoryButtonVisible(boolean visible) {
+-        mHistoryButton.setVisibility(visible ? View.VISIBLE : View.GONE);
++        mHistoryButtonVisible = visible;
++        updateButtonVisibility();
++    }
++
++    private void updateButtonVisibility() {
++        mSettingsButton.setVisibility(
++                mSettingsButtonVisible && !mColorOSClearAll ? View.VISIBLE : View.GONE);
++        mHistoryButton.setVisibility(
++                mHistoryButtonVisible && !mColorOSClearAll ? View.VISIBLE : View.GONE);
++    }
++
++    private void updateColorOSStyle() {
++        final boolean colorOS = Settings.Secure.getIntForUser(
++                mContext.getContentResolver(), "ax_qs_style", 0, UserHandle.USER_CURRENT)
++                == QS_STYLE_COLOROS;
++        if (colorOS == mColorOSClearAll) return;
++        mColorOSClearAll = colorOS;
++        if (colorOS) {
++            final Resources res = getResources();
++            final ConstraintLayout.LayoutParams params = new ConstraintLayout.LayoutParams(
++                    res.getDimensionPixelSize(R.dimen.coloros_footer_clear_all_width),
++                    res.getDimensionPixelSize(R.dimen.coloros_footer_clear_all_height));
++            params.startToStart = ConstraintLayout.LayoutParams.PARENT_ID;
++            params.endToEnd = ConstraintLayout.LayoutParams.PARENT_ID;
++            params.topToTop = ConstraintLayout.LayoutParams.PARENT_ID;
++            mClearAllButton.setLayoutParams(params);
++        } else {
++            mClearAllButton.setLayoutParams(new ConstraintLayout.LayoutParams(mClearAllParams));
++        }
++        updateButtonVisibility();
++        updateClearAllButtonText();
++    }
++
++    private Drawable colorOSClearAllBackground(@ColorInt int onSurface) {
++        final Resources res = getResources();
++        final GradientDrawable pill = new GradientDrawable();
++        pill.setShape(GradientDrawable.RECTANGLE);
++        pill.setCornerRadius(res.getDimension(R.dimen.coloros_footer_clear_all_height) / 2f);
++        pill.setColor(ColorUtils.setAlphaComponent(onSurface, COLOROS_CLEAR_ALL_FILL_ALPHA));
++        final Drawable icon = mContext.getDrawable(R.drawable.ic_close).mutate();
++        icon.setTint(onSurface);
++        final LayerDrawable layers = new LayerDrawable(new Drawable[] {pill, icon});
++        final int iconSize = res.getDimensionPixelSize(R.dimen.coloros_footer_clear_all_icon);
++        layers.setLayerSize(1, iconSize, iconSize);
++        layers.setLayerGravity(1, Gravity.CENTER);
++        return new RippleDrawable(
++                Utils.getColorAttr(mContext, android.R.attr.colorControlHighlight), layers, null);
++    }
++
++    @Override
++    protected void onAttachedToWindow() {
++        super.onAttachedToWindow();
++        mContext.getContentResolver().registerContentObserver(
++                Settings.Secure.getUriFor("ax_qs_style"),
++                false,
++                mQsStyleObserver,
++                UserHandle.USER_ALL);
++        updateColors();
++    }
++
++    @Override
++    protected void onDetachedFromWindow() {
++        mContext.getContentResolver().unregisterContentObserver(mQsStyleObserver);
++        super.onDetachedFromWindow();
+     }
+ 
+     /**
+@@ -168,7 +259,7 @@ public class FooterView extends StackScrollerDecorView {
+         if (mClearAllButtonTextId == 0) {
+             return; // not initialized yet
+         }
+-        mClearAllButton.setText(getContext().getString(mClearAllButtonTextId));
++        mClearAllButton.setText(mColorOSClearAll ? "" : getContext().getString(mClearAllButtonTextId));
+     }
+ 
+     /** Set the accessibility content description for the "Clear all" button. */
+@@ -236,6 +327,8 @@ public class FooterView extends StackScrollerDecorView {
+         }
+         super.onFinishInflate();
+         mClearAllButton = (FooterViewButton) findSecondaryView();
++        mClearAllParams = new ConstraintLayout.LayoutParams(
++                (ConstraintLayout.LayoutParams) mClearAllButton.getLayoutParams());
+         mSettingsButton = findViewById(R.id.settings_button);
+         mHistoryButton = findViewById(R.id.history_button);
+         mSeenNotifsFooterTextView = findViewById(R.id.unlock_prompt_footer);
+@@ -303,6 +396,7 @@ public class FooterView extends StackScrollerDecorView {
+      * Update the text and background colors for the current color palette and night mode setting.
+      */
+     public void updateColors() {
++        updateColorOSStyle();
+         Resources.Theme theme = mContext.getTheme();
+         final @ColorInt int onSurface = mContext.getColor(
+                 com.android.internal.R.color.materialColorOnSurface);
+@@ -344,7 +438,8 @@ public class FooterView extends StackScrollerDecorView {
+             scHigh = 0;
+         }
+ 
+-        mClearAllButton.setBackground(clearAllBg);
++        mClearAllButton.setBackground(
++                mColorOSClearAll ? colorOSClearAllBackground(onSurface) : clearAllBg);
+         mClearAllButton.setTextColor(onSurface);
+ 
+         mSettingsButton.setBackground(settingsBg);
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
+index 3ab94dde8..b166d5ae8 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
+@@ -32,8 +32,12 @@ import android.animation.ValueAnimator;
+ import android.annotation.IntDef;
+ import android.annotation.SuppressLint;
+ import android.content.Context;
++import android.content.res.Configuration;
++import android.database.ContentObserver;
+ import android.graphics.Color;
+ import android.os.Handler;
++import android.os.UserHandle;
++import android.provider.Settings;
+ import android.util.Log;
+ import android.util.MathUtils;
+ import android.util.Pair;
+@@ -50,6 +54,7 @@ import com.android.app.tracing.coroutines.TrackTracer;
+ import com.android.internal.annotations.VisibleForTesting;
+ import com.android.internal.colorextraction.ColorExtractor.GradientColors;
+ import com.android.internal.graphics.ColorUtils;
++import com.android.internal.graphics.drawable.BackgroundBlurDrawable;
+ import com.android.internal.util.ContrastColorUtil;
+ import com.android.internal.util.function.TriConsumer;
+ import com.android.keyguard.BouncerPanelExpansionCalculator;
+@@ -225,6 +230,8 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
+     private static final int TAG_START_ALPHA = R.id.scrim_alpha_start;
+     private static final int TAG_END_ALPHA = R.id.scrim_alpha_end;
+     private static final float NOT_INITIALIZED = -1;
++    private static final int QS_STYLE_COLOROS = 2;
++    private static final int COLOROS_LIGHT_SHADE_VEIL = 0x59F0F2F7;
+ 
+     private ScrimState mState = ScrimState.UNINITIALIZED;
+ 
+@@ -563,6 +570,19 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
+                     mWindowRootViewBlurInteractor.get().isBlurCurrentlySupported(),
+                     this::handleBlurSupportedChanged);
+         }
++        if (Flags.notificationShadeBlur()) {
++            final ContentObserver qsStyleObserver = new ContentObserver(mHandler) {
++                @Override
++                public void onChange(boolean selfChange) {
++                    onThemeChanged();
++                }
++            };
++            mContext.getContentResolver().registerContentObserver(
++                    Settings.Secure.getUriFor("ax_qs_style"),
++                    false,
++                    qsStyleObserver,
++                    UserHandle.USER_ALL);
++        }
+     }
+ 
+     private boolean isBlurCurrentlySupported() {
+@@ -1055,6 +1075,7 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
+ 
+     private void applyState() {
+         debugLog("Applying state: " + mState.name());
++        updateColorOSGlass();
+         mInFrontTint = mState.getFrontTint();
+         mBehindTint = mState.getBehindTint();
+         mNotificationsTint = mState.getNotifTint();
+@@ -1742,9 +1763,37 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
+     }
+ 
+     private int getShadePanelColor() {
++        if (isColorOSBackdrop()) {
++            return Color.TRANSPARENT;
++        }
+         return ShadeColors.shadePanel(mContext, isBlurCurrentlySupported(), true);
+     }
+ 
++    private void updateColorOSGlass() {
++        if (mScrimBehind == null) return;
++        final boolean glass = (mState == ScrimState.UNLOCKED || mState == ScrimState.SHADE_LOCKED)
++                && isColorOSBackdrop();
++        if (!glass) {
++            mScrimBehind.setGlass(0, 0);
++        } else if (isNightMode()) {
++            mScrimBehind.setGlass(BackgroundBlurDrawable.MATERIAL_PANEL_DARK, 0);
++        } else {
++            mScrimBehind.setGlass(BackgroundBlurDrawable.MATERIAL_PANEL_LIGHT,
++                    COLOROS_LIGHT_SHADE_VEIL);
++        }
++    }
++
++    private boolean isColorOSBackdrop() {
++        return Flags.notificationShadeBlur() && isBlurCurrentlySupported()
++                && Settings.Secure.getIntForUser(mContext.getContentResolver(),
++                        "ax_qs_style", 0, UserHandle.USER_CURRENT) == QS_STYLE_COLOROS;
++    }
++
++    private boolean isNightMode() {
++        return (mContext.getResources().getConfiguration().uiMode
++                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
++    }
++
+     private void onThemeChanged() {
+         if (mScrimBehind != null) cancelAnimator(ViewState.getChildTag(mScrimBehind, TAG_KEY_ANIM));
+         if (mNotificationsScrim != null) cancelAnimator(ViewState.getChildTag(mNotificationsScrim, TAG_KEY_ANIM));
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBarTransitionAnimatorController.kt b/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBarTransitionAnimatorController.kt
+index 631768aba..cf59bac70 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBarTransitionAnimatorController.kt
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/StatusBarTransitionAnimatorController.kt
+@@ -80,6 +80,7 @@ class StatusBarTransitionAnimatorController(
+         linearProgress: Float,
+     ) {
+         delegate.onTransitionAnimationProgress(state, progress, linearProgress)
++        shadeAnimationInteractor.setLaunchProgress(linearProgress)
+         val hideIcons =
+             getProgress(
+                 ActivityTransitionAnimator.TIMINGS,
